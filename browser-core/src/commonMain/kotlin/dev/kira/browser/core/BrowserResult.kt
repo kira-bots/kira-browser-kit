@@ -16,6 +16,10 @@ sealed interface BrowserError {
 
     data class Timeout(override val message: String) : BrowserError
 
+    data class Permission(override val message: String) : BrowserError
+
+    data class Cancelled(override val message: String = "Cancelled") : BrowserError
+
     data class Unknown(override val message: String) : BrowserError
 }
 
