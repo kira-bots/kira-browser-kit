@@ -18,7 +18,9 @@ sealed interface BrowserError {
 
     data class Permission(override val message: String) : BrowserError
 
-    data class Cancelled(override val message: String = "Cancelled") : BrowserError
+    data object Cancelled : BrowserError {
+        override val message: String = "Cancelled"
+    }
 
     data class Unknown(override val message: String) : BrowserError
 }
