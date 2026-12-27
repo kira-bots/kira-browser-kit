@@ -57,7 +57,9 @@ import androidx.compose.ui.graphics.ImageBitmap
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.layout.onSizeChanged
+import androidx.compose.ui.platform.LocalFocusManager
 import androidx.compose.ui.platform.LocalLayoutDirection
+import androidx.compose.ui.platform.LocalSoftwareKeyboardController
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.contentDescription
@@ -220,6 +222,8 @@ fun RemoteBrowserCanvas(
     var draftText by remember { mutableStateOf("") }
     var maskInput by remember(state.passwordFieldFocused) { mutableStateOf(state.passwordFieldFocused) }
     val latestCallbacks by rememberUpdatedState(callbacks)
+    val focusManager = LocalFocusManager.current
+    val keyboardController = LocalSoftwareKeyboardController.current
 
     Column(
         modifier = modifier
@@ -334,6 +338,8 @@ fun RemoteBrowserCanvas(
                 .testTag("remote_browser_canvas")
                 .pointerInput(state.viewportWidthCss, state.viewportHeightCss) {
                     detectTapGestures { offset ->
+                        focusManager.clearFocus(force = true)
+                        keyboardController?.hide()
                         mapCanvasPointToCssViewport(
                             tap = offset,
                             canvasSize = canvasSize,
@@ -491,6 +497,8 @@ fun RemoteBrowserCanvas(
         Button(
             onClick = {
                 draftText = ""
+                focusManager.clearFocus(force = true)
+                keyboardController?.hide()
                 callbacks.onDoneHandBack()
             },
             shape = RoundedCornerShape(999.dp),

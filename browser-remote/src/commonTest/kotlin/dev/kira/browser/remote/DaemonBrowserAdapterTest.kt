@@ -53,4 +53,86 @@ class DaemonBrowserAdapterTest {
         assertIs<BrowserResult.Failure>(blocked)
         assertIs<BrowserError.Policy>(blocked.error)
     }
+
+    @Test
+    fun repeatedTakeoverStartPollStopCyclesNeverFreezeOrLeakControl() = runTest {
+        var screencastRunning = false
+        var frameSeq = 0L
+        val transport = FakeTransport { _, method, _ ->
+            when (method) {
+                "browser.open" -> BrowserResult.Success(
+                    buildJsonObject {
+                        put("snapshotId", "s1")
+                        put("url", "https://x.com/home")
+                        put("title", "Home / X")
+                        put("domain", "x.com")
+                        put("elements", buildJsonArray {})
+                        put("visibleTextExcerpt", "Feed")
+                    },
+                )
+                "browser.takeover.start" -> {
+                    screencastRunning = true
+                    frameSeq++
+                    BrowserResult.Success(
+                        buildJsonObject {
+                            put("active", true)
+                            put("url", "https://x.com/home")
+                            put("title", "Home / X")
+                            put("sessionId", frameSeq)
+                            put("viewportWidth", 390)
+                            put("viewportHeight", 844)
+                        },
+                    )
+                }
+                "browser.takeover.frame" -> BrowserResult.Success(
+                    buildJsonObject {
+                        put("active", screencastRunning)
+                        put("url", "https://x.com/home")
+                        put("title", "Home / X")
+                        put("sessionId", ++frameSeq)
+                        put("viewportWidth", 390)
+                        put("viewportHeight", 844)
+                    },
+                )
+                "browser.takeover.stop" -> {
+                    screencastRunning = false
+                    BrowserResult.Success(buildJsonObject { put("stopped", true) })
+                }
+                "browser.snapshot" -> BrowserResult.Success(
+                    buildJsonObject {
+                        put("snapshotId", "s2")
+                        put("url", "https://x.com/home")
+                        put("title", "Home / X")
+                        put("domain", "x.com")
+                        put("elements", buildJsonArray {})
+                        put("visibleTextExcerpt", "Resumed")
+                    },
+                )
+                else -> BrowserResult.Failure(BrowserError.Unavailable("unexpected $method"))
+            }
+        }
+        val adapter = DaemonBrowserAdapter(transport, daemonIdProvider = { "d1" })
+        assertIs<BrowserResult.Success<*>>(adapter.open("https://x.com/home"))
+
+        // Stress test 10 back-to-back Take Control -> Poll -> Hand Back -> Snapshot cycles.
+        repeat(10) {
+            val started = adapter.startTakeover(quality = 55, maxWidth = 640, mobile = true)
+            assertIs<BrowserResult.Success<RemoteTakeoverFrame>>(started)
+            assertEquals(true, adapter.session.value?.userHasControl)
+            assertEquals(true, adapter.session.value?.sheetOpen)
+
+            val frame = adapter.pollTakeoverFrame(ackSessionId = started.value.frameSessionId)
+            assertIs<BrowserResult.Success<RemoteTakeoverFrame>>(frame)
+
+            val stopped = adapter.stopTakeover()
+            assertIs<BrowserResult.Success<Unit>>(stopped)
+            assertEquals(false, adapter.session.value?.userHasControl)
+            assertEquals(false, adapter.session.value?.sheetOpen)
+            assertEquals(false, screencastRunning)
+
+            // LLM access must immediately resume without deadlock or stale blindness.
+            val resumed = adapter.snapshot()
+            assertIs<BrowserResult.Success<*>>(resumed)
+        }
+    }
 }
