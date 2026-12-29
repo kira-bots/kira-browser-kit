@@ -18,6 +18,11 @@ class BrowserGuardAndScriptsTest {
         assertEquals("https", allowed.origin.scheme)
 
         assertIs<BrowserUrlCheck.Allowed>(BrowserUrlGuard.validate("https://1.1.1.1/dns-query"))
+        val unwrapped = assertIs<BrowserUrlCheck.Allowed>(
+            BrowserUrlGuard.validate("x-safari-https://redirect.x.com/i/flow/login?foo=1"),
+        )
+        assertEquals("https://redirect.x.com/i/flow/login?foo=1", unwrapped.normalizedUrl)
+        assertEquals("redirect.x.com", unwrapped.origin.host)
     }
 
     @Test

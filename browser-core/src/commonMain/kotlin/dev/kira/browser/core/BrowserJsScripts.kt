@@ -747,6 +747,45 @@ object BrowserJsScripts {
 
                 // 4. Visible text extraction across scoped matches, active modal, main document,
                 // open Shadow DOM trees (e.g. X Chat `dm-message-scroller`), and accessible same-origin iframes.
+                // Strictly excludes <noscript>, <script>, <style>, and <template> so SPAs hydrating
+                // (e.g. x.com/home) NEVER surface misleading "JavaScript is not available." noscript fallback text.
+                function safeVisibleText(node, limit) {
+                  if (!node || limit <= 0) return "";
+                  var inner = "";
+                  try { inner = clean(node.innerText || "", limit); } catch (_iErr) {}
+                  if (inner) return inner;
+                  try {
+                    var docOwner = node.ownerDocument || document;
+                    var NF = (docOwner.defaultView && docOwner.defaultView.NodeFilter) || NodeFilter;
+                    var walker = docOwner.createTreeWalker(node, NF.SHOW_TEXT, {
+                      acceptNode: function(tn) {
+                        var p = tn.parentElement;
+                        while (p && p !== node) {
+                          var t = (p.tagName || "").toUpperCase();
+                          if (t === "NOSCRIPT" || t === "SCRIPT" || t === "STYLE" || t === "TEMPLATE") {
+                            return NF.FILTER_REJECT;
+                          }
+                          p = p.parentElement;
+                        }
+                        return NF.FILTER_ACCEPT;
+                      }
+                    });
+                    var acc = [];
+                    var totalLen = 0;
+                    var cur;
+                    while ((cur = walker.nextNode()) && totalLen < limit) {
+                      var seg = clean(cur.nodeValue || "", limit - totalLen);
+                      if (seg) {
+                        acc.push(seg);
+                        totalLen += seg.length + 1;
+                      }
+                    }
+                    return clean(acc.join(" "), limit);
+                  } catch (_wErr) {
+                    return "";
+                  }
+                }
+
                 function collectShadowTexts(rootNode, budget, outParts, seenSet) {
                   if (!rootNode || budget <= 0) return;
                   try {
@@ -755,7 +794,7 @@ object BrowserJsScripts {
                       var sr = els[i].shadowRoot;
                       if (!sr || seenSet.indexOf(sr) !== -1) continue;
                       seenSet.push(sr);
-                      var st = clean(sr.innerText || sr.textContent || "", budget);
+                      var st = safeVisibleText(sr, budget);
                       if (st && outParts.indexOf(st) === -1) {
                         outParts.push(st);
                         budget -= st.length;
@@ -769,7 +808,7 @@ object BrowserJsScripts {
                 function extractNodeText(node, limit) {
                   if (!node) return "";
                   var parts = [];
-                  var primary = clean(node.innerText || node.textContent || "", limit);
+                  var primary = safeVisibleText(node, limit);
                   if (primary) parts.push(primary);
                   var remaining = limit - primary.length;
                   if (remaining > 80) {
@@ -805,7 +844,7 @@ object BrowserJsScripts {
                     var frEntry = roots[frIdx];
                     var room = Math.max(300, MAX_TEXT - textParts.join(" | ").length);
                     if (frEntry.inShadow && frEntry.root) {
-                      var shTxt = clean(frEntry.root.innerText || frEntry.root.textContent || "", room);
+                      var shTxt = safeVisibleText(frEntry.root, room);
                       if (shTxt && textParts.indexOf(shTxt) === -1 && textParts.join(" ").indexOf(shTxt) === -1) {
                         textParts.push(shTxt);
                       }
@@ -872,21 +911,61 @@ object BrowserJsScripts {
                   try {
                     $RESOLVE_REF_JS
                     var el = resolveKiraRef($ref);
-                    if (!el) return JSON.stringify({ ok: false, error: "ref_not_found" });
+                    if (!el) return JSON.stringify({ ok: false, status: "ref_not_found", error: "ref_not_found" });
                     var doc = el.ownerDocument || document;
                     var win = doc.defaultView || window;
                     if (el.scrollIntoView) el.scrollIntoView({ block: "center", inline: "nearest" });
+                    var rect = el.getBoundingClientRect ? el.getBoundingClientRect() : { left: 0, top: 0, width: 0, height: 0 };
+                    if (rect.width < 1 || rect.height < 1) {
+                      return JSON.stringify({ ok: false, status: "target_not_clickable", error: "target_not_clickable" });
+                    }
+                    var cx = rect.left + rect.width / 2;
+                    var cy = rect.top + rect.height / 2;
+                    if (doc.elementFromPoint) {
+                      var hit = doc.elementFromPoint(cx, cy);
+                      if (hit && hit !== el && !el.contains(hit) && !hit.contains(el)) {
+                        var blocker = (hit.tagName || "el").toLowerCase() + (hit.id ? ("#" + hit.id) : "") + (hit.getAttribute && hit.getAttribute("role") ? ("[role=" + hit.getAttribute("role") + "]") : "");
+                        return JSON.stringify({ ok: false, status: "occluded", error: "occluded", occluded_by: blocker, action_dispatched: false });
+                      }
+                    }
+                    function probeState(target) {
+                      var dlgs = doc.querySelectorAll('[role="dialog"],dialog[open],[aria-modal="true"]').length;
+                      var tSig = (target.checked !== undefined ? String(!!target.checked) : "") + "|" +
+                        (target.getAttribute ? (target.getAttribute("aria-pressed") || "") + "|" + (target.getAttribute("aria-checked") || "") + "|" + (target.getAttribute("aria-expanded") || "") : "") + "|" +
+                        (typeof target.className === "string" ? target.className.slice(0, 120) : "");
+                      return {
+                        url: String(win.location ? win.location.href : ""),
+                        nodes: doc.getElementsByTagName("*").length,
+                        dlgs: dlgs,
+                        tSig: tSig
+                      };
+                    }
+                    var pre = probeState(el);
                     if (el.focus) el.focus();
                     try {
                       var PE = win.PointerEvent || PointerEvent;
                       var ME = win.MouseEvent || MouseEvent;
-                      el.dispatchEvent(new PE("pointerdown", { bubbles: true, cancelable: true }));
-                      el.dispatchEvent(new ME("mousedown", { bubbles: true, cancelable: true }));
-                      el.dispatchEvent(new PE("pointerup", { bubbles: true, cancelable: true }));
-                      el.dispatchEvent(new ME("mouseup", { bubbles: true, cancelable: true }));
+                      var evOpts = { bubbles: true, cancelable: true, view: win, clientX: cx, clientY: cy, button: 0, buttons: 1 };
+                      el.dispatchEvent(new PE("pointerdown", evOpts));
+                      el.dispatchEvent(new ME("mousedown", evOpts));
+                      el.dispatchEvent(new PE("pointerup", evOpts));
+                      el.dispatchEvent(new ME("mouseup", evOpts));
                     } catch (_e) {}
                     el.click();
-                    return JSON.stringify({ ok: true });
+                    var post = probeState(el);
+                    var urlChanged = pre.url !== post.url;
+                    var dialogOpened = post.dlgs > pre.dlgs;
+                    var domMutated = urlChanged || dialogOpened || pre.nodes !== post.nodes || pre.tSig !== post.tSig;
+                    return JSON.stringify({
+                      ok: true,
+                      status: "ok",
+                      action_dispatched: true,
+                      verdict: urlChanged ? "navigated" : (domMutated ? "changed" : "no_change"),
+                      url_changed: urlChanged,
+                      dom_mutated: domMutated,
+                      dialog_opened: dialogOpened,
+                      target_rect: { x: rect.left, y: rect.top, width: rect.width, height: rect.height }
+                    });
                   } catch (err) {
                     return JSON.stringify({ ok: false, error: String(err && err.message ? err.message : err) });
                   }
@@ -996,9 +1075,10 @@ object BrowserJsScripts {
                     }
                     el.dispatchEvent(new Ev("change", { bubbles: true }));
                     if ($submit) {
-                      el.dispatchEvent(new KEv("keydown", { key: "Enter", code: "Enter", keyCode: 13, bubbles: true }));
+                      var kdEv = new KEv("keydown", { key: "Enter", code: "Enter", keyCode: 13, bubbles: true, cancelable: true });
+                      var notCancelled = el.dispatchEvent(kdEv);
                       el.dispatchEvent(new KEv("keyup", { key: "Enter", code: "Enter", keyCode: 13, bubbles: true }));
-                      if (el.form && el.form.requestSubmit) { el.form.requestSubmit(); }
+                      if (notCancelled && !kdEv.defaultPrevented && el.form && el.form.requestSubmit) { el.form.requestSubmit(); }
                     }
                     return JSON.stringify({ ok: true });
                   } catch (err) {
@@ -1070,10 +1150,11 @@ object BrowserJsScripts {
                     var win = doc.defaultView || window;
                     var KEv = win.KeyboardEvent || KeyboardEvent;
                     if (el.focus) el.focus();
-                    el.dispatchEvent(new KEv("keydown", { key: "Enter", code: "Enter", keyCode: 13, bubbles: true, cancelable: true }));
+                    var kdEv = new KEv("keydown", { key: "Enter", code: "Enter", keyCode: 13, bubbles: true, cancelable: true });
+                    var notCancelled = el.dispatchEvent(kdEv);
                     el.dispatchEvent(new KEv("keypress", { key: "Enter", code: "Enter", keyCode: 13, bubbles: true, cancelable: true }));
                     el.dispatchEvent(new KEv("keyup", { key: "Enter", code: "Enter", keyCode: 13, bubbles: true }));
-                    if (el.form && el.form.requestSubmit) { el.form.requestSubmit(); }
+                    if (notCancelled && !kdEv.defaultPrevented && el.form && el.form.requestSubmit) { el.form.requestSubmit(); }
                     return JSON.stringify({ ok: true });
                   } catch (err) {
                     return JSON.stringify({ ok: false, error: String(err && err.message ? err.message : err) });

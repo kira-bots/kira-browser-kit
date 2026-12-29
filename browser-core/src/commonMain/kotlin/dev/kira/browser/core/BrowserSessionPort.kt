@@ -4,6 +4,7 @@ import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.serialization.Serializable
+import kotlinx.serialization.json.JsonObject
 
 /** Which browser execution tier handles an interactive web session. */
 enum class BrowserTarget(val wire: String) {
@@ -100,6 +101,11 @@ data class BrowserPageSnapshot(
     val target: String? = null,
     val sessionHealth: String? = null,
     val fallbackNote: String? = null,
+    val actionVerdict: String? = null,
+    val urlChanged: Boolean? = null,
+    val domMutated: Boolean? = null,
+    val dialogOpened: Boolean? = null,
+    val occludedBy: String? = null,
 )
 
 sealed interface BrowserAction {
@@ -227,6 +233,26 @@ interface BrowserSessionPort {
     /** Exports domain-scoped cookies + localStorage for encrypted sync to a remote server browser. */
     suspend fun exportSessionForSync(domainOverride: String? = null): BrowserResult<ExportedBrowserSession> =
         BrowserResult.Failure(BrowserError.Policy("Browser session export is not supported on this platform"))
+
+    /** Waits for a selector, text, URL fragment, or dialog condition before snapshotting. */
+    suspend fun waitFor(params: JsonObject): BrowserResult<JsonObject> =
+        BrowserResult.Failure(BrowserError.Policy("browser_wait_for is only supported on daemon browser sessions"))
+
+    /** Executes an ordered batch of browser actions with optional stop-on-no-change. */
+    suspend fun batch(params: JsonObject): BrowserResult<JsonObject> =
+        BrowserResult.Failure(BrowserError.Policy("browser_batch is only supported on daemon browser sessions"))
+
+    /** Runs a read-only CSS selector query returning redacted element metadata. */
+    suspend fun domQuery(params: JsonObject): BrowserResult<JsonObject> =
+        BrowserResult.Failure(BrowserError.Policy("browser_dom_query is only supported on daemon browser sessions"))
+
+    /** Reads the strictly redacted recent XHR/Fetch/Document network log. */
+    suspend fun networkLog(params: JsonObject): BrowserResult<JsonObject> =
+        BrowserResult.Failure(BrowserError.Policy("browser_network_log is only supported on daemon browser sessions"))
+
+    /** Reads strictly redacted cookie metadata (names/domains/expiry, zero values). */
+    suspend fun cookieStatus(params: JsonObject): BrowserResult<JsonObject> =
+        BrowserResult.Failure(BrowserError.Policy("browser_cookie_status is only supported on daemon browser sessions"))
 
     suspend fun clearPersistentSessionData(): BrowserResult<Unit>
 

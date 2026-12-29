@@ -300,6 +300,34 @@ class DaemonBrowserAdapter(
         }
     }
 
+    private suspend fun callExtendedBrowserRpc(method: String, extra: JsonObject): BrowserResult<JsonObject> {
+        if (isHumanTakeoverActive()) return llmBlindFailure()
+        val daemonId = resolveDaemonId() ?: return noDaemonFailure()
+        val merged = baseParams {
+            extra.forEach { (k, v) ->
+                if (k != "approved" && k != "spaceId" && k != "profileId") {
+                    put(k, v)
+                }
+            }
+        }
+        return daemonBridge.callRpc(daemonId, method, merged)
+    }
+
+    override suspend fun waitFor(params: JsonObject): BrowserResult<JsonObject> =
+        callExtendedBrowserRpc("browser.wait_for", params)
+
+    override suspend fun batch(params: JsonObject): BrowserResult<JsonObject> =
+        callExtendedBrowserRpc("browser.batch", params)
+
+    override suspend fun domQuery(params: JsonObject): BrowserResult<JsonObject> =
+        callExtendedBrowserRpc("browser.dom_query", params)
+
+    override suspend fun networkLog(params: JsonObject): BrowserResult<JsonObject> =
+        callExtendedBrowserRpc("browser.network_log", params)
+
+    override suspend fun cookieStatus(params: JsonObject): BrowserResult<JsonObject> =
+        callExtendedBrowserRpc("browser.cookie_status", params)
+
     // ---- RemoteBrowserTakeoverPort ----
 
     override suspend fun startTakeover(quality: Int, maxWidth: Int, mobile: Boolean): BrowserResult<RemoteTakeoverFrame> {
@@ -555,6 +583,13 @@ class DaemonBrowserAdapter(
     ): BrowserResult<BrowserPageSnapshot> {
         val status = obj["status"]?.jsonPrimitive?.contentOrNull ?: "ok"
         return when (status) {
+            "occluded" -> {
+                val blocker = obj["occluded_by"]?.jsonPrimitive?.contentOrNull ?: "overlay"
+                BrowserResult.Failure(BrowserError.Unknown("TARGET_OCCLUDED: click was not dispatched because center is occluded by $blocker"))
+            }
+            "target_not_clickable" -> {
+                BrowserResult.Failure(BrowserError.Unknown("TARGET_NOT_CLICKABLE: element has zero or detached bounding box"))
+            }
             "require_hitl" -> {
                 val summary = obj["summary"]?.jsonPrimitive?.contentOrNull ?: "Confirm irreversible browser action"
                 val rule = obj["matchedRule"]?.jsonPrimitive?.contentOrNull ?: "hitl_guard"

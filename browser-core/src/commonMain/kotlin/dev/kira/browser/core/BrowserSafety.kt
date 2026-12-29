@@ -197,8 +197,20 @@ object BrowserUrlGuard {
     private val CONTROL_CHARS = Regex("""[\u0000-\u001F\u007F]""")
     private val HEX_OR_DEC_LITERAL = Regex("""^(0x[0-9a-f]+|[0-9]+)$""", RegexOption.IGNORE_CASE)
 
-    fun validate(rawUrl: String): BrowserUrlCheck {
+    /** Unwraps iOS Safari redirect wrapper schemes (`x-safari-https://...` -> `https://...`). */
+    fun normalizeUrl(rawUrl: String): String {
         val trimmed = rawUrl.trim()
+        return when {
+            trimmed.startsWith("x-safari-https://", ignoreCase = true) ->
+                "https://" + trimmed.substring("x-safari-https://".length)
+            trimmed.startsWith("x-safari-http://", ignoreCase = true) ->
+                "http://" + trimmed.substring("x-safari-http://".length)
+            else -> trimmed
+        }
+    }
+
+    fun validate(rawUrl: String): BrowserUrlCheck {
+        val trimmed = normalizeUrl(rawUrl)
         if (trimmed.isEmpty()) return BrowserUrlCheck.Blocked("URL is empty")
         if (CONTROL_CHARS.containsMatchIn(trimmed) || trimmed.any { it.isWhitespace() }) {
             return BrowserUrlCheck.Blocked("URL contains control characters or whitespace")
@@ -338,12 +350,23 @@ object BrowserActionClassifier {
         "رمز الأمان",
     ).map(::normalizeArabic).distinct()
 
+    private val BENIGN_NAV_LINK_WORDS = setOf("post", "reply", "share", "publish", "submit")
+
+    private fun containsArabicTerm(normalizedText: String, normalizedTerm: String): Boolean {
+        if (' ' in normalizedTerm) return normalizedTerm in normalizedText
+        val tokens = normalizedText.split(Regex("""[^\p{L}\p{N}]+""")).filter { it.isNotEmpty() }
+        return tokens.any { tok ->
+            tok == normalizedTerm ||
+                (tok.length > normalizedTerm.length && tok.startsWith("ال") && tok.substring(2) == normalizedTerm)
+        }
+    }
+
     fun isIrreversibleLabel(label: String): Boolean {
         val trimmed = label.trim()
         if (trimmed.isEmpty()) return false
         if (EN_IRREVERSIBLE_REGEX.containsMatchIn(trimmed)) return true
         val normAr = normalizeArabic(trimmed)
-        return AR_IRREVERSIBLE_TERMS.any { term -> term in normAr }
+        return AR_IRREVERSIBLE_TERMS.any { term -> containsArabicTerm(normAr, term) }
     }
 
     fun isSensitiveElement(element: BrowserRefElement): Boolean {
@@ -360,6 +383,16 @@ object BrowserActionClassifier {
     fun isIrreversibleElement(element: BrowserRefElement): Boolean {
         if (element.irreversibleHint) return true
         if (element.inputType.equals("submit", ignoreCase = true)) return true
+        val isNavLink = element.role.equals("link", ignoreCase = true) || element.tag.equals("a", ignoreCase = true)
+        if (isNavLink) {
+            val matches = EN_IRREVERSIBLE_REGEX.findAll(element.label.trim()).map { it.value.lowercase() }.toList()
+            if (matches.isNotEmpty() && matches.all { it in BENIGN_NAV_LINK_WORDS }) {
+                val normAr = normalizeArabic(element.label.trim())
+                if (AR_IRREVERSIBLE_TERMS.none { term -> containsArabicTerm(normAr, term) }) {
+                    return false
+                }
+            }
+        }
         return isIrreversibleLabel(element.label)
     }
 
