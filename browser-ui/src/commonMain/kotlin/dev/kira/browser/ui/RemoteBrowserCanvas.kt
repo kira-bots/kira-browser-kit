@@ -44,6 +44,7 @@ import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.Immutable
 import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.Stable
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -53,6 +54,7 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.ImageBitmap
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.layout.ContentScale
@@ -63,6 +65,7 @@ import androidx.compose.ui.platform.LocalSoftwareKeyboardController
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.heading
 import androidx.compose.ui.semantics.selected
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.font.FontWeight
@@ -80,6 +83,12 @@ import kotlinx.coroutines.withContext
 import kotlin.math.min
 import kotlin.time.TimeSource
 
+private val CanvasFrameShape = RoundedCornerShape(16.dp)
+private val BannerCardShape = RoundedCornerShape(14.dp)
+private val CanvasPillShape = RoundedCornerShape(999.dp)
+
+private class CanvasSizeHolder(var value: IntSize = IntSize.Zero)
+
 enum class RemoteViewportMode(val cssWidth: Int, val cssHeight: Int) {
     MOBILE(cssWidth = 390, cssHeight = 844),
     DESKTOP(cssWidth = 1280, cssHeight = 800),
@@ -92,8 +101,10 @@ enum class RemoteTakeoverReasonUi {
     CAPTCHA,
 }
 
+@Immutable
 data class CssPoint(val x: Double, val y: Double)
 
+@Immutable
 data class CssScrollDelta(val deltaX: Double, val deltaY: Double)
 
 @Immutable
@@ -132,6 +143,7 @@ data class RemoteBrowserCanvasUiState(
         listOf(url, title, daemonLabel, frameSeq, viewportWidthCss, viewportHeightCss, viewportMode, passwordFieldFocused, passkeyDetected, takeoverReason).hashCode()
 }
 
+@Stable
 interface RemoteBrowserCallbacks {
     fun onTap(cssX: Double, cssY: Double)
     fun onScroll(cssX: Double, cssY: Double, deltaX: Double, deltaY: Double)
@@ -218,7 +230,7 @@ fun RemoteBrowserCanvas(
         onDispose { activeBitmap = null }
     }
 
-    var canvasSize by remember { mutableStateOf(IntSize.Zero) }
+    val canvasSizeHolder = remember { CanvasSizeHolder() }
     var draftText by remember { mutableStateOf("") }
     var maskInput by remember(state.passwordFieldFocused) { mutableStateOf(state.passwordFieldFocused) }
     val latestCallbacks by rememberUpdatedState(callbacks)
@@ -238,35 +250,13 @@ fun RemoteBrowserCanvas(
             .padding(12.dp),
         verticalArrangement = Arrangement.spacedBy(8.dp),
     ) {
-        val targetBadgeText = state.daemonLabel?.takeIf { it.isNotBlank() }?.let(strings.targetDaemonFmt)
-            ?: strings.targetDaemon
-        FlowRow(
-            modifier = Modifier.fillMaxWidth(),
-            horizontalArrangement = Arrangement.spacedBy(6.dp),
-            verticalArrangement = Arrangement.spacedBy(6.dp),
-            itemVerticalAlignment = Alignment.CenterVertically,
-        ) {
-            BrowserBadgePill(
-                text = targetBadgeText,
-                fg = colors.primary,
-                bg = colors.primary.copy(alpha = 0.16f),
-                showDot = false,
-                modifier = Modifier.testTag("remote_browser_target_badge"),
-            )
-            BrowserBadgePill(
-                text = strings.humanControlBadge,
-                fg = colors.warning,
-                bg = colors.warning.copy(alpha = 0.16f),
-                showDot = true,
-                modifier = Modifier.testTag("remote_browser_blind_badge"),
-            )
-            ViewportModeToggle(
-                mode = state.viewportMode,
-                colors = colors,
-                strings = strings,
-                onSelect = callbacks::onToggleViewport,
-            )
-        }
+        RemoteBrowserHeaderBar(
+            daemonLabel = state.daemonLabel,
+            viewportMode = state.viewportMode,
+            colors = colors,
+            strings = strings,
+            onToggleViewport = { mode -> latestCallbacks.onToggleViewport(mode) },
+        )
 
         CompositionLocalProvider(LocalLayoutDirection provides LayoutDirection.Ltr) {
             Text(
@@ -280,35 +270,11 @@ fun RemoteBrowserCanvas(
         }
 
         if (state.passkeyDetected) {
-            Column(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .clip(RoundedCornerShape(14.dp))
-                    .background(colors.surfaceElevated)
-                    .border(1.dp, colors.primary.copy(alpha = 0.35f), RoundedCornerShape(14.dp))
-                    .padding(12.dp)
-                    .testTag("remote_browser_passkey_banner"),
-                verticalArrangement = Arrangement.spacedBy(6.dp),
-            ) {
-                Text(
-                    text = strings.passkeyTitle,
-                    fontSize = 13.sp,
-                    fontWeight = FontWeight.SemiBold,
-                    color = colors.onSurface,
-                )
-                Text(
-                    text = strings.passkeyBody,
-                    fontSize = 12.sp,
-                    color = colors.onSurfaceVariant,
-                )
-                Button(
-                    onClick = { callbacks.onContinueOnPhone(state.url) },
-                    colors = ButtonDefaults.buttonColors(containerColor = colors.primary, contentColor = colors.onPrimary),
-                    modifier = Modifier.testTag("remote_browser_continue_phone_btn"),
-                ) {
-                    Text(strings.continueOnPhone, fontSize = 13.sp)
-                }
-            }
+            RemoteBrowserPasskeyBanner(
+                colors = colors,
+                strings = strings,
+                onContinueOnPhone = { latestCallbacks.onContinueOnPhone(state.url) },
+            )
         }
 
         state.takeoverReason?.let { reason ->
@@ -326,182 +292,54 @@ fun RemoteBrowserCanvas(
             )
         }
 
-        Box(
+        RemoteBrowserViewportSurface(
+            activeBitmap = activeBitmap,
+            viewportWidthCss = state.viewportWidthCss,
+            viewportHeightCss = state.viewportHeightCss,
+            canvasSizeHolder = canvasSizeHolder,
+            colors = colors,
+            strings = strings,
+            onTap = { x, y ->
+                focusManager.clearFocus(force = true)
+                keyboardController?.hide()
+                latestCallbacks.onTap(x, y)
+            },
+            onScroll = { x, y, dx, dy -> latestCallbacks.onScroll(x, y, dx, dy) },
             modifier = Modifier
                 .weight(1f)
-                .fillMaxWidth()
-                .clip(RoundedCornerShape(16.dp))
-                .background(colors.surfaceVariant)
-                .border(1.dp, colors.borderSubtle, RoundedCornerShape(16.dp))
-                .onSizeChanged { canvasSize = it }
-                .semantics { contentDescription = strings.canvasContentDescription }
-                .testTag("remote_browser_canvas")
-                .pointerInput(state.viewportWidthCss, state.viewportHeightCss) {
-                    detectTapGestures { offset ->
-                        focusManager.clearFocus(force = true)
-                        keyboardController?.hide()
-                        mapCanvasPointToCssViewport(
-                            tap = offset,
-                            canvasSize = canvasSize,
-                            viewportWidthCss = state.viewportWidthCss,
-                            viewportHeightCss = state.viewportHeightCss,
-                        )?.let { pt -> latestCallbacks.onTap(pt.x, pt.y) }
-                    }
-                }
-                .pointerInput(state.viewportWidthCss, state.viewportHeightCss) {
-                    var accDx = 0.0
-                    var accDy = 0.0
-                    var lastAnchor = CssPoint(state.viewportWidthCss / 2.0, state.viewportHeightCss / 2.0)
-                    var lastFlushMark = TimeSource.Monotonic.markNow()
-                    fun flushAccumulatedScroll() {
-                        if (accDx != 0.0 || accDy != 0.0) {
-                            latestCallbacks.onScroll(lastAnchor.x, lastAnchor.y, accDx, accDy)
-                            accDx = 0.0
-                            accDy = 0.0
-                            lastFlushMark = TimeSource.Monotonic.markNow()
-                        }
-                    }
-                    detectDragGestures(
-                        onDragEnd = { flushAccumulatedScroll() },
-                        onDragCancel = {
-                            accDx = 0.0
-                            accDy = 0.0
-                        },
-                    ) { change, dragAmount ->
-                        change.consume()
-                        lastAnchor = mapCanvasPointToCssViewport(
-                            tap = change.position,
-                            canvasSize = canvasSize,
-                            viewportWidthCss = state.viewportWidthCss,
-                            viewportHeightCss = state.viewportHeightCss,
-                        ) ?: CssPoint(state.viewportWidthCss / 2.0, state.viewportHeightCss / 2.0)
-                        val delta = mapCanvasDragToCssScroll(
-                            dragAmount = dragAmount,
-                            canvasSize = canvasSize,
-                            viewportWidthCss = state.viewportWidthCss,
-                            viewportHeightCss = state.viewportHeightCss,
-                        )
-                        accDx += delta.deltaX
-                        accDy += delta.deltaY
-                        if (lastFlushMark.elapsedNow().inWholeMilliseconds >= 150L) {
-                            flushAccumulatedScroll()
-                        }
-                    }
-                },
-            contentAlignment = Alignment.Center,
-        ) {
-            val frame = activeBitmap
-            if (frame != null) {
-                Image(
-                    bitmap = frame,
-                    contentDescription = strings.canvasContentDescription,
-                    contentScale = ContentScale.Fit,
-                    modifier = Modifier.fillMaxSize(),
-                )
-            } else {
-                Column(
-                    horizontalAlignment = Alignment.CenterHorizontally,
-                    verticalArrangement = Arrangement.spacedBy(8.dp),
-                ) {
-                    CircularProgressIndicator(
-                        color = colors.primary,
-                        strokeWidth = 2.dp,
-                        modifier = Modifier.size(24.dp),
-                    )
-                    Text(
-                        text = strings.waitingForFrame,
-                        fontSize = 12.sp,
-                        color = colors.onSurfaceVariant,
-                    )
-                }
-            }
-        }
+                .fillMaxWidth(),
+        )
 
-        val submitDraftText: () -> Unit = {
-            if (draftText.isNotEmpty()) {
-                val payload = draftText
-                draftText = ""
-                callbacks.onInsertText(payload)
-            }
-        }
-        Row(
-            modifier = Modifier.fillMaxWidth(),
-            verticalAlignment = Alignment.CenterVertically,
-            horizontalArrangement = Arrangement.spacedBy(6.dp),
-        ) {
-            OutlinedTextField(
-                value = draftText,
-                onValueChange = { draftText = it },
-                placeholder = {
-                    Text(
-                        if (maskInput) strings.passwordPlaceholder else strings.textPlaceholder,
-                        fontSize = 13.sp,
-                        color = colors.onSurfaceVariant,
-                        maxLines = 1,
-                        overflow = TextOverflow.Ellipsis,
-                    )
-                },
-                singleLine = true,
-                visualTransformation = if (maskInput) PasswordVisualTransformation() else VisualTransformation.None,
-                keyboardOptions = KeyboardOptions(
-                    keyboardType = if (maskInput) KeyboardType.Password else KeyboardType.Text,
-                    imeAction = ImeAction.Send,
-                ),
-                keyboardActions = KeyboardActions(onSend = { submitDraftText() }),
-                trailingIcon = {
-                    TextButton(
-                        onClick = { maskInput = !maskInput },
-                        modifier = Modifier
-                            .semantics { contentDescription = strings.maskToggleCd }
-                            .testTag("remote_browser_mask_toggle"),
-                    ) {
-                        Text(
-                            text = if (maskInput) "•••" else "Aa",
-                            fontSize = 12.sp,
-                            color = if (maskInput) colors.warning else colors.onSurfaceVariant,
-                        )
-                    }
-                },
-                modifier = Modifier.weight(1f).testTag("remote_browser_text_input"),
-            )
-            Button(
-                enabled = draftText.isNotEmpty(),
-                onClick = submitDraftText,
-                colors = ButtonDefaults.buttonColors(containerColor = colors.primary, contentColor = colors.onPrimary),
-                modifier = Modifier.testTag("remote_browser_insert_btn"),
-            ) {
-                Text(strings.sendText, fontSize = 13.sp)
-            }
-        }
+        RemoteBrowserInputBar(
+            draftText = draftText,
+            onDraftTextChange = { draftText = it },
+            maskInput = maskInput,
+            onToggleMask = { maskInput = !maskInput },
+            onSubmit = {
+                if (draftText.isNotEmpty()) {
+                    val payload = draftText
+                    draftText = ""
+                    latestCallbacks.onInsertText(payload)
+                }
+            },
+            colors = colors,
+            strings = strings,
+        )
 
-        FlowRow(
-            modifier = Modifier.fillMaxWidth(),
-            horizontalArrangement = Arrangement.spacedBy(6.dp),
-            verticalArrangement = Arrangement.spacedBy(6.dp),
-            itemVerticalAlignment = Alignment.CenterVertically,
-        ) {
-            OutlinedButton(
-                onClick = { callbacks.onKey("Backspace") },
-                modifier = Modifier.testTag("remote_browser_key_backspace"),
-            ) { Text(strings.keyBackspace, fontSize = 12.sp, color = colors.onSurface) }
-            OutlinedButton(
-                onClick = { callbacks.onKey("Tab") },
-                modifier = Modifier.testTag("remote_browser_key_tab"),
-            ) { Text(strings.keyTab, fontSize = 12.sp, color = colors.onSurface) }
-            OutlinedButton(
-                onClick = { callbacks.onKey("Enter") },
-                modifier = Modifier.testTag("remote_browser_key_enter"),
-            ) { Text(strings.keyEnter, fontSize = 12.sp, color = colors.onSurface) }
-        }
+        RemoteBrowserKeyStrip(
+            colors = colors,
+            strings = strings,
+            onKey = { key -> latestCallbacks.onKey(key) },
+        )
 
         Button(
             onClick = {
                 draftText = ""
                 focusManager.clearFocus(force = true)
                 keyboardController?.hide()
-                callbacks.onDoneHandBack()
+                latestCallbacks.onDoneHandBack()
             },
-            shape = RoundedCornerShape(999.dp),
+            shape = CanvasPillShape,
             colors = ButtonDefaults.buttonColors(containerColor = colors.primary, contentColor = colors.onPrimary),
             modifier = Modifier
                 .fillMaxWidth()
@@ -514,18 +352,288 @@ fun RemoteBrowserCanvas(
 }
 
 @Composable
+private fun RemoteBrowserHeaderBar(
+    daemonLabel: String?,
+    viewportMode: RemoteViewportMode,
+    colors: BrowserUiColors,
+    strings: BrowserUiStrings,
+    onToggleViewport: (RemoteViewportMode) -> Unit,
+    modifier: Modifier = Modifier,
+) {
+    val targetBadgeText = daemonLabel?.takeIf { it.isNotBlank() }?.let(strings.targetDaemonFmt)
+        ?: strings.targetDaemon
+    FlowRow(
+        modifier = modifier.fillMaxWidth(),
+        horizontalArrangement = Arrangement.spacedBy(6.dp),
+        verticalArrangement = Arrangement.spacedBy(6.dp),
+        itemVerticalAlignment = Alignment.CenterVertically,
+    ) {
+        BrowserBadgePill(
+            text = targetBadgeText,
+            fg = colors.primary,
+            bg = colors.primary.copy(alpha = 0.16f),
+            showDot = false,
+            modifier = Modifier.testTag("remote_browser_target_badge"),
+        )
+        BrowserBadgePill(
+            text = strings.humanControlBadge,
+            fg = colors.warning,
+            bg = colors.warning.copy(alpha = 0.16f),
+            showDot = true,
+            modifier = Modifier.testTag("remote_browser_blind_badge"),
+        )
+        ViewportModeToggle(
+            mode = viewportMode,
+            colors = colors,
+            strings = strings,
+            onSelect = onToggleViewport,
+        )
+    }
+}
+
+@Composable
+private fun RemoteBrowserPasskeyBanner(
+    colors: BrowserUiColors,
+    strings: BrowserUiStrings,
+    onContinueOnPhone: () -> Unit,
+    modifier: Modifier = Modifier,
+) {
+    Column(
+        modifier = modifier
+            .fillMaxWidth()
+            .clip(BannerCardShape)
+            .background(colors.surfaceElevated)
+            .border(1.dp, colors.primary.copy(alpha = 0.35f), BannerCardShape)
+            .padding(12.dp)
+            .testTag("remote_browser_passkey_banner"),
+        verticalArrangement = Arrangement.spacedBy(6.dp),
+    ) {
+        Text(
+            text = strings.passkeyTitle,
+            fontSize = 13.sp,
+            fontWeight = FontWeight.SemiBold,
+            color = colors.onSurface,
+            modifier = Modifier.semantics { heading() },
+        )
+        Text(
+            text = strings.passkeyBody,
+            fontSize = 12.sp,
+            color = colors.onSurfaceVariant,
+        )
+        Button(
+            onClick = onContinueOnPhone,
+            colors = ButtonDefaults.buttonColors(containerColor = colors.primary, contentColor = colors.onPrimary),
+            modifier = Modifier.testTag("remote_browser_continue_phone_btn"),
+        ) {
+            Text(strings.continueOnPhone, fontSize = 13.sp)
+        }
+    }
+}
+
+@Composable
+private fun RemoteBrowserViewportSurface(
+    activeBitmap: ImageBitmap?,
+    viewportWidthCss: Int,
+    viewportHeightCss: Int,
+    canvasSizeHolder: CanvasSizeHolder,
+    colors: BrowserUiColors,
+    strings: BrowserUiStrings,
+    onTap: (Double, Double) -> Unit,
+    onScroll: (Double, Double, Double, Double) -> Unit,
+    modifier: Modifier = Modifier,
+) {
+    val latestOnTap by rememberUpdatedState(onTap)
+    val latestOnScroll by rememberUpdatedState(onScroll)
+    Box(
+        modifier = modifier
+            .clip(CanvasFrameShape)
+            .background(colors.surfaceVariant)
+            .border(1.dp, colors.borderSubtle, CanvasFrameShape)
+            .onSizeChanged { canvasSizeHolder.value = it }
+            .semantics { contentDescription = strings.canvasContentDescription }
+            .testTag("remote_browser_canvas")
+            .pointerInput(viewportWidthCss, viewportHeightCss) {
+                detectTapGestures { offset ->
+                    mapCanvasPointToCssViewport(
+                        tap = offset,
+                        canvasSize = canvasSizeHolder.value,
+                        viewportWidthCss = viewportWidthCss,
+                        viewportHeightCss = viewportHeightCss,
+                    )?.let { pt -> latestOnTap(pt.x, pt.y) }
+                }
+            }
+            .pointerInput(viewportWidthCss, viewportHeightCss) {
+                var accDx = 0.0
+                var accDy = 0.0
+                var lastAnchor = CssPoint(viewportWidthCss / 2.0, viewportHeightCss / 2.0)
+                var lastFlushMark = TimeSource.Monotonic.markNow()
+                fun flushAccumulatedScroll() {
+                    if (accDx != 0.0 || accDy != 0.0) {
+                        latestOnScroll(lastAnchor.x, lastAnchor.y, accDx, accDy)
+                        accDx = 0.0
+                        accDy = 0.0
+                        lastFlushMark = TimeSource.Monotonic.markNow()
+                    }
+                }
+                detectDragGestures(
+                    onDragEnd = { flushAccumulatedScroll() },
+                    onDragCancel = {
+                        accDx = 0.0
+                        accDy = 0.0
+                    },
+                ) { change, dragAmount ->
+                    change.consume()
+                    lastAnchor = mapCanvasPointToCssViewport(
+                        tap = change.position,
+                        canvasSize = canvasSizeHolder.value,
+                        viewportWidthCss = viewportWidthCss,
+                        viewportHeightCss = viewportHeightCss,
+                    ) ?: CssPoint(viewportWidthCss / 2.0, viewportHeightCss / 2.0)
+                    val delta = mapCanvasDragToCssScroll(
+                        dragAmount = dragAmount,
+                        canvasSize = canvasSizeHolder.value,
+                        viewportWidthCss = viewportWidthCss,
+                        viewportHeightCss = viewportHeightCss,
+                    )
+                    accDx += delta.deltaX
+                    accDy += delta.deltaY
+                    if (lastFlushMark.elapsedNow().inWholeMilliseconds >= 150L) {
+                        flushAccumulatedScroll()
+                    }
+                }
+            },
+        contentAlignment = Alignment.Center,
+    ) {
+        if (activeBitmap != null) {
+            Image(
+                bitmap = activeBitmap,
+                contentDescription = strings.canvasContentDescription,
+                contentScale = ContentScale.Fit,
+                modifier = Modifier.fillMaxSize(),
+            )
+        } else {
+            Column(
+                horizontalAlignment = Alignment.CenterHorizontally,
+                verticalArrangement = Arrangement.spacedBy(8.dp),
+            ) {
+                CircularProgressIndicator(
+                    color = colors.primary,
+                    strokeWidth = 2.dp,
+                    modifier = Modifier.size(24.dp),
+                )
+                Text(
+                    text = strings.waitingForFrame,
+                    fontSize = 12.sp,
+                    color = colors.onSurfaceVariant,
+                )
+            }
+        }
+    }
+}
+
+@Composable
+private fun RemoteBrowserInputBar(
+    draftText: String,
+    onDraftTextChange: (String) -> Unit,
+    maskInput: Boolean,
+    onToggleMask: () -> Unit,
+    onSubmit: () -> Unit,
+    colors: BrowserUiColors,
+    strings: BrowserUiStrings,
+    modifier: Modifier = Modifier,
+) {
+    Row(
+        modifier = modifier.fillMaxWidth(),
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.spacedBy(6.dp),
+    ) {
+        OutlinedTextField(
+            value = draftText,
+            onValueChange = onDraftTextChange,
+            placeholder = {
+                Text(
+                    if (maskInput) strings.passwordPlaceholder else strings.textPlaceholder,
+                    fontSize = 13.sp,
+                    color = colors.onSurfaceVariant,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                )
+            },
+            singleLine = true,
+            visualTransformation = if (maskInput) PasswordVisualTransformation() else VisualTransformation.None,
+            keyboardOptions = KeyboardOptions(
+                keyboardType = if (maskInput) KeyboardType.Password else KeyboardType.Text,
+                imeAction = ImeAction.Send,
+            ),
+            keyboardActions = KeyboardActions(onSend = { onSubmit() }),
+            trailingIcon = {
+                TextButton(
+                    onClick = onToggleMask,
+                    modifier = Modifier
+                        .semantics { contentDescription = strings.maskToggleCd }
+                        .testTag("remote_browser_mask_toggle"),
+                ) {
+                    Text(
+                        text = if (maskInput) "•••" else "Aa",
+                        fontSize = 12.sp,
+                        color = if (maskInput) colors.warning else colors.onSurfaceVariant,
+                    )
+                }
+            },
+            modifier = Modifier.weight(1f).testTag("remote_browser_text_input"),
+        )
+        Button(
+            enabled = draftText.isNotEmpty(),
+            onClick = onSubmit,
+            colors = ButtonDefaults.buttonColors(containerColor = colors.primary, contentColor = colors.onPrimary),
+            modifier = Modifier.testTag("remote_browser_insert_btn"),
+        ) {
+            Text(strings.sendText, fontSize = 13.sp)
+        }
+    }
+}
+
+@Composable
+private fun RemoteBrowserKeyStrip(
+    colors: BrowserUiColors,
+    strings: BrowserUiStrings,
+    onKey: (String) -> Unit,
+    modifier: Modifier = Modifier,
+) {
+    FlowRow(
+        modifier = modifier.fillMaxWidth(),
+        horizontalArrangement = Arrangement.spacedBy(6.dp),
+        verticalArrangement = Arrangement.spacedBy(6.dp),
+        itemVerticalAlignment = Alignment.CenterVertically,
+    ) {
+        OutlinedButton(
+            onClick = { onKey("Backspace") },
+            modifier = Modifier.testTag("remote_browser_key_backspace"),
+        ) { Text(strings.keyBackspace, fontSize = 12.sp, color = colors.onSurface) }
+        OutlinedButton(
+            onClick = { onKey("Tab") },
+            modifier = Modifier.testTag("remote_browser_key_tab"),
+        ) { Text(strings.keyTab, fontSize = 12.sp, color = colors.onSurface) }
+        OutlinedButton(
+            onClick = { onKey("Enter") },
+            modifier = Modifier.testTag("remote_browser_key_enter"),
+        ) { Text(strings.keyEnter, fontSize = 12.sp, color = colors.onSurface) }
+    }
+}
+
+@Composable
 private fun BrowserBadgePill(
     text: String,
-    fg: androidx.compose.ui.graphics.Color,
-    bg: androidx.compose.ui.graphics.Color,
+    fg: Color,
+    bg: Color,
     showDot: Boolean,
     modifier: Modifier = Modifier,
 ) {
     Row(
         modifier = modifier
-            .clip(RoundedCornerShape(999.dp))
+            .clip(CanvasPillShape)
             .background(bg)
-            .border(1.dp, fg.copy(alpha = 0.28f), RoundedCornerShape(999.dp))
+            .border(1.dp, fg.copy(alpha = 0.28f), CanvasPillShape)
             .padding(horizontal = 8.dp, vertical = 3.dp),
         verticalAlignment = Alignment.CenterVertically,
         horizontalArrangement = Arrangement.spacedBy(5.dp),
@@ -543,10 +651,11 @@ private fun ViewportModeToggle(
     colors: BrowserUiColors,
     strings: BrowserUiStrings,
     onSelect: (RemoteViewportMode) -> Unit,
+    modifier: Modifier = Modifier,
 ) {
     Row(
-        modifier = Modifier
-            .clip(RoundedCornerShape(999.dp))
+        modifier = modifier
+            .clip(CanvasPillShape)
             .background(colors.surfaceVariant)
             .padding(2.dp),
         horizontalArrangement = Arrangement.spacedBy(2.dp),
@@ -575,15 +684,18 @@ private fun ViewportChip(
     colors: BrowserUiColors,
     tag: String,
     onClick: () -> Unit,
+    modifier: Modifier = Modifier,
 ) {
     Box(
-        modifier = Modifier
-            .clip(RoundedCornerShape(999.dp))
+        modifier = modifier
+            .clip(CanvasPillShape)
             .background(if (selected) colors.primary else colors.surfaceVariant)
             .semantics { this.selected = selected }
             .clickable(role = Role.Tab, onClick = onClick)
-            .padding(horizontal = 10.dp, vertical = 4.dp)
+            .heightIn(min = 34.dp)
+            .padding(horizontal = 10.dp, vertical = 6.dp)
             .testTag(tag),
+        contentAlignment = Alignment.Center,
     ) {
         Text(
             text = label,

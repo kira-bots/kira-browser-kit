@@ -17,17 +17,23 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.Immutable
+import androidx.compose.runtime.remember
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.semantics.Role
+import androidx.compose.ui.semantics.clearAndSetSemantics
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+
+private val LiveBarShape = RoundedCornerShape(14.dp)
+private val LivePillShape = RoundedCornerShape(999.dp)
 
 enum class LiveBrowserStatusUi {
     LOADING,
@@ -70,7 +76,6 @@ fun LiveBrowserBar(
     colors: BrowserUiColors = BrowserUiColors(),
     strings: BrowserUiStrings = BrowserUiStrings(),
 ) {
-    val shape = RoundedCornerShape(14.dp)
     val (statusText, dotColor) = when {
         session.userHasControl || session.status == LiveBrowserStatusUi.USER_CONTROL ->
             strings.statusUserControl to colors.success
@@ -83,17 +88,26 @@ fun LiveBrowserBar(
         else ->
             strings.statusBrowsing to colors.primary
     }
-    val headline = buildString {
-        if (session.takeoverUnavailable) {
-            append(strings.takeoverUnavailable)
-        } else if (!session.syncStatusMessage.isNullOrBlank()) {
-            append(session.syncStatusMessage)
-        } else {
-            append(session.domain.ifBlank { strings.liveBrowserTitle })
-            val cleanTitle = session.title.trim()
-            if (cleanTitle.isNotEmpty() && !cleanTitle.equals(session.domain, ignoreCase = true)) {
-                append(" · ")
-                append(cleanTitle)
+    val headline = remember(
+        session.takeoverUnavailable,
+        session.syncStatusMessage,
+        session.domain,
+        session.title,
+        strings.takeoverUnavailable,
+        strings.liveBrowserTitle,
+    ) {
+        buildString {
+            if (session.takeoverUnavailable) {
+                append(strings.takeoverUnavailable)
+            } else if (!session.syncStatusMessage.isNullOrBlank()) {
+                append(session.syncStatusMessage)
+            } else {
+                append(session.domain.ifBlank { strings.liveBrowserTitle })
+                val cleanTitle = session.title.trim()
+                if (cleanTitle.isNotEmpty() && !cleanTitle.equals(session.domain, ignoreCase = true)) {
+                    append(" · ")
+                    append(cleanTitle)
+                }
             }
         }
     }
@@ -105,7 +119,6 @@ fun LiveBrowserBar(
         else ->
             strings.targetPhone
     }
-    val targetBadgeShape = RoundedCornerShape(999.dp)
     val targetBadgeBg = if (session.isDaemonTarget) colors.primary.copy(alpha = 0.16f) else colors.surfaceVariant
     val targetBadgeFg = if (session.isDaemonTarget) colors.primary else colors.onSurfaceVariant
     val controlLabel = when {
@@ -113,84 +126,19 @@ fun LiveBrowserBar(
         session.takeoverConnecting -> strings.statusLoading
         else -> strings.takeControl
     }
-    val controlShape = RoundedCornerShape(999.dp)
     val controlBg = if (session.userHasControl || session.takeoverConnecting) colors.surfaceVariant else colors.primary
     val controlFg = if (session.userHasControl || session.takeoverConnecting) colors.onSurface else colors.onPrimary
+    val controlClick = if (session.userHasControl) onReturnControl else onTakeControl
     val showSyncAction = session.canSyncToWorkspace && onSyncToWorkspace != null
-
-    val targetBadge: @Composable () -> Unit = {
-        Box(
-            modifier = Modifier
-                .widthIn(max = 132.dp)
-                .clip(targetBadgeShape)
-                .background(targetBadgeBg)
-                .border(1.dp, targetBadgeFg.copy(alpha = 0.28f), targetBadgeShape)
-                .padding(horizontal = 7.dp, vertical = 2.dp)
-                .testTag("chat.browser.target-badge"),
-            contentAlignment = Alignment.Center,
-        ) {
-            Text(
-                text = targetBadgeText,
-                fontSize = 11.sp,
-                fontWeight = FontWeight.SemiBold,
-                color = targetBadgeFg,
-                maxLines = 1,
-                softWrap = false,
-                overflow = TextOverflow.Ellipsis,
-            )
-        }
-    }
-
-    val controlButton: @Composable () -> Unit = {
-        Box(
-            modifier = Modifier
-                .clip(controlShape)
-                .background(controlBg)
-                .semantics { contentDescription = controlLabel }
-                .clickable(
-                    enabled = !session.takeoverConnecting,
-                    role = Role.Button,
-                    onClick = if (session.userHasControl) onReturnControl else onTakeControl,
-                )
-                .heightIn(min = 30.dp)
-                .padding(horizontal = 11.dp, vertical = 5.dp)
-                .testTag("chat.browser.take-control"),
-            contentAlignment = Alignment.Center,
-        ) {
-            Text(
-                text = controlLabel,
-                fontSize = 11.sp,
-                fontWeight = FontWeight.SemiBold,
-                color = controlFg,
-                maxLines = 1,
-                softWrap = false,
-            )
-        }
-    }
-
-    val closeButton: @Composable () -> Unit = {
-        Box(
-            modifier = Modifier
-                .size(28.dp)
-                .clip(CircleShape)
-                .background(colors.surfaceVariant)
-                .semantics { contentDescription = strings.closeSession }
-                .clickable(role = Role.Button, onClick = onClose)
-                .testTag("chat.browser.close"),
-            contentAlignment = Alignment.Center,
-        ) {
-            Text("✕", fontSize = 12.sp, color = colors.onSurfaceVariant)
-        }
-    }
 
     if (showSyncAction) {
         val syncLabel = if (session.syncingToWorkspace) strings.syncingToWorkspace else strings.syncToWorkspace
         Column(
             modifier = modifier
                 .fillMaxWidth()
-                .clip(shape)
+                .clip(LiveBarShape)
                 .background(colors.surfaceElevated)
-                .border(1.dp, colors.borderSubtle, shape)
+                .border(1.dp, colors.borderSubtle, LiveBarShape)
                 .padding(horizontal = 10.dp, vertical = 7.dp)
                 .testTag("chat.browser.bar"),
             verticalArrangement = Arrangement.spacedBy(6.dp),
@@ -200,15 +148,12 @@ fun LiveBrowserBar(
                 verticalAlignment = Alignment.CenterVertically,
                 horizontalArrangement = Arrangement.spacedBy(6.dp),
             ) {
-                Box(
-                    modifier = Modifier
-                        .size(7.dp)
-                        .clip(CircleShape)
-                        .background(dotColor)
-                        .semantics { contentDescription = statusText }
-                        .testTag("chat.browser.status"),
+                LiveBrowserStatusDot(statusText = statusText, color = dotColor)
+                LiveBrowserTargetBadge(
+                    text = targetBadgeText,
+                    background = targetBadgeBg,
+                    foreground = targetBadgeFg,
                 )
-                targetBadge()
                 Text(
                     text = headline,
                     fontSize = 12.sp,
@@ -218,63 +163,51 @@ fun LiveBrowserBar(
                     overflow = TextOverflow.Ellipsis,
                     modifier = Modifier.weight(1f).testTag("chat.browser.title"),
                 )
-                closeButton()
+                LiveBrowserCloseButton(
+                    contentDescription = strings.closeSession,
+                    colors = colors,
+                    onClick = onClose,
+                )
             }
             Row(
                 modifier = Modifier.fillMaxWidth(),
                 verticalAlignment = Alignment.CenterVertically,
                 horizontalArrangement = Arrangement.spacedBy(6.dp, Alignment.End),
             ) {
-                Box(
-                    modifier = Modifier
-                        .clip(controlShape)
-                        .background(colors.surfaceVariant)
-                        .border(1.dp, colors.borderSubtle, controlShape)
-                        .semantics { contentDescription = strings.syncToWorkspaceCd }
-                        .clickable(
-                            enabled = !session.syncingToWorkspace,
-                            role = Role.Button,
-                            onClick = onSyncToWorkspace,
-                        )
-                        .heightIn(min = 30.dp)
-                        .padding(horizontal = 9.dp, vertical = 5.dp)
-                        .testTag("chat.browser.sync-workspace"),
-                    contentAlignment = Alignment.Center,
-                ) {
-                    Text(
-                        text = syncLabel,
-                        fontSize = 11.sp,
-                        fontWeight = FontWeight.Medium,
-                        color = colors.onSurface,
-                        maxLines = 1,
-                        softWrap = false,
-                        overflow = TextOverflow.Ellipsis,
-                    )
-                }
-                controlButton()
+                LiveBrowserSyncPill(
+                    label = syncLabel,
+                    contentDescription = strings.syncToWorkspaceCd,
+                    enabled = !session.syncingToWorkspace,
+                    colors = colors,
+                    onClick = onSyncToWorkspace,
+                )
+                LiveBrowserControlPill(
+                    label = controlLabel,
+                    enabled = !session.takeoverConnecting,
+                    background = controlBg,
+                    foreground = controlFg,
+                    onClick = controlClick,
+                )
             }
         }
     } else {
         Row(
             modifier = modifier
                 .fillMaxWidth()
-                .clip(shape)
+                .clip(LiveBarShape)
                 .background(colors.surfaceElevated)
-                .border(1.dp, colors.borderSubtle, shape)
+                .border(1.dp, colors.borderSubtle, LiveBarShape)
                 .padding(horizontal = 10.dp, vertical = 6.dp)
                 .testTag("chat.browser.bar"),
             verticalAlignment = Alignment.CenterVertically,
             horizontalArrangement = Arrangement.spacedBy(6.dp),
         ) {
-            Box(
-                modifier = Modifier
-                    .size(7.dp)
-                    .clip(CircleShape)
-                    .background(dotColor)
-                    .semantics { contentDescription = statusText }
-                    .testTag("chat.browser.status"),
+            LiveBrowserStatusDot(statusText = statusText, color = dotColor)
+            LiveBrowserTargetBadge(
+                text = targetBadgeText,
+                background = targetBadgeBg,
+                foreground = targetBadgeFg,
             )
-            targetBadge()
             Text(
                 text = headline,
                 fontSize = 12.sp,
@@ -284,8 +217,161 @@ fun LiveBrowserBar(
                 overflow = TextOverflow.Ellipsis,
                 modifier = Modifier.weight(1f).testTag("chat.browser.title"),
             )
-            controlButton()
-            closeButton()
+            LiveBrowserControlPill(
+                label = controlLabel,
+                enabled = !session.takeoverConnecting,
+                background = controlBg,
+                foreground = controlFg,
+                onClick = controlClick,
+            )
+            LiveBrowserCloseButton(
+                contentDescription = strings.closeSession,
+                colors = colors,
+                onClick = onClose,
+            )
         }
+    }
+}
+
+@Composable
+private fun LiveBrowserStatusDot(
+    statusText: String,
+    color: Color,
+    modifier: Modifier = Modifier,
+) {
+    Box(
+        modifier = modifier
+            .size(7.dp)
+            .clip(CircleShape)
+            .background(color)
+            .semantics { contentDescription = statusText }
+            .testTag("chat.browser.status"),
+    )
+}
+
+@Composable
+private fun LiveBrowserTargetBadge(
+    text: String,
+    background: Color,
+    foreground: Color,
+    modifier: Modifier = Modifier,
+) {
+    Box(
+        modifier = modifier
+            .widthIn(max = 132.dp)
+            .clip(LivePillShape)
+            .background(background)
+            .border(1.dp, foreground.copy(alpha = 0.28f), LivePillShape)
+            .padding(horizontal = 7.dp, vertical = 2.dp)
+            .testTag("chat.browser.target-badge"),
+        contentAlignment = Alignment.Center,
+    ) {
+        Text(
+            text = text,
+            fontSize = 11.sp,
+            fontWeight = FontWeight.SemiBold,
+            color = foreground,
+            maxLines = 1,
+            softWrap = false,
+            overflow = TextOverflow.Ellipsis,
+        )
+    }
+}
+
+@Composable
+private fun LiveBrowserControlPill(
+    label: String,
+    enabled: Boolean,
+    background: Color,
+    foreground: Color,
+    onClick: () -> Unit,
+    modifier: Modifier = Modifier,
+) {
+    Box(
+        modifier = modifier
+            .clip(LivePillShape)
+            .background(background)
+            .semantics { contentDescription = label }
+            .clickable(
+                enabled = enabled,
+                role = Role.Button,
+                onClick = onClick,
+            )
+            .heightIn(min = 34.dp)
+            .padding(horizontal = 11.dp, vertical = 6.dp)
+            .testTag("chat.browser.take-control"),
+        contentAlignment = Alignment.Center,
+    ) {
+        Text(
+            text = label,
+            fontSize = 11.sp,
+            fontWeight = FontWeight.SemiBold,
+            color = foreground,
+            maxLines = 1,
+            softWrap = false,
+        )
+    }
+}
+
+@Composable
+private fun LiveBrowserSyncPill(
+    label: String,
+    contentDescription: String,
+    enabled: Boolean,
+    colors: BrowserUiColors,
+    onClick: () -> Unit,
+    modifier: Modifier = Modifier,
+) {
+    Box(
+        modifier = modifier
+            .clip(LivePillShape)
+            .background(colors.surfaceVariant)
+            .border(1.dp, colors.borderSubtle, LivePillShape)
+            .semantics { this.contentDescription = contentDescription }
+            .clickable(
+                enabled = enabled,
+                role = Role.Button,
+                onClick = onClick,
+            )
+            .heightIn(min = 34.dp)
+            .padding(horizontal = 10.dp, vertical = 6.dp)
+            .testTag("chat.browser.sync-workspace"),
+        contentAlignment = Alignment.Center,
+    ) {
+        Text(
+            text = label,
+            fontSize = 11.sp,
+            fontWeight = FontWeight.Medium,
+            color = colors.onSurface,
+            maxLines = 1,
+            softWrap = false,
+            overflow = TextOverflow.Ellipsis,
+        )
+    }
+}
+
+@Composable
+private fun LiveBrowserCloseButton(
+    contentDescription: String,
+    colors: BrowserUiColors,
+    onClick: () -> Unit,
+    modifier: Modifier = Modifier,
+) {
+    Box(
+        modifier = modifier
+            .size(34.dp)
+            .clip(CircleShape)
+            .background(colors.surfaceVariant)
+            .semantics { this.contentDescription = contentDescription }
+            .clickable(role = Role.Button, onClick = onClick)
+            .testTag("chat.browser.close"),
+        contentAlignment = Alignment.Center,
+    ) {
+        Text(
+            text = "✕",
+            fontSize = 12.sp,
+            color = colors.onSurfaceVariant,
+            modifier = Modifier.clearAndSetSemantics {},
+        )
     }
 }
