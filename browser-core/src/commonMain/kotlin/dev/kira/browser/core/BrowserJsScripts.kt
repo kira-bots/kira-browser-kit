@@ -419,8 +419,26 @@ object BrowserJsScripts {
                   var cx = Math.max(1, Math.min(vw - 1, rect.left + rect.width / 2));
                   var cy = Math.max(1, Math.min(vh - 1, rect.top + rect.height / 2));
                   var topEl = hitOwner.elementFromPoint(cx, cy);
+                  var shadowGuard = 0;
+                  while (topEl && topEl.shadowRoot && typeof topEl.shadowRoot.elementFromPoint === "function" && shadowGuard < 12) {
+                    var innerTop = topEl.shadowRoot.elementFromPoint(cx, cy);
+                    if (!innerTop || innerTop === topEl) break;
+                    topEl = innerTop;
+                    shadowGuard++;
+                  }
                   if (!topEl) return false;
-                  if (topEl === testEl || testEl.contains(topEl) || topEl.contains(testEl)) return false;
+                  function modalShadowContains(anc, desc) {
+                    if (!anc || !desc) return false;
+                    if (anc === desc) return true;
+                    if (anc.contains && anc.contains(desc)) return true;
+                    var node = desc;
+                    while (node) {
+                      if (node === anc) return true;
+                      node = node.parentNode || node.host || null;
+                    }
+                    return false;
+                  }
+                  if (modalShadowContains(testEl, topEl) || modalShadowContains(topEl, testEl)) return false;
                   // Only count as modal-occluded if the hit element is inside the active modal or its backdrop sibling.
                   return !!(modalInfo.el.contains && modalInfo.el.contains(topEl)) ||
                     (getStyle(topEl) && getStyle(topEl).position === "fixed");
@@ -921,9 +939,35 @@ object BrowserJsScripts {
                     }
                     var cx = rect.left + rect.width / 2;
                     var cy = rect.top + rect.height / 2;
-                    if (doc.elementFromPoint) {
-                      var hit = doc.elementFromPoint(cx, cy);
-                      if (hit && hit !== el && !el.contains(hit) && !hit.contains(el)) {
+                    function shadowContains(ancestor, descendant) {
+                      if (!ancestor || !descendant) return false;
+                      if (ancestor === descendant) return true;
+                      if (ancestor.contains && ancestor.contains(descendant)) return true;
+                      var cur = descendant;
+                      while (cur) {
+                        if (cur === ancestor) return true;
+                        cur = cur.parentNode || cur.host || null;
+                      }
+                      return false;
+                    }
+                    function deepElementFromPoint(startRoot, x, y) {
+                      if (!startRoot || typeof startRoot.elementFromPoint !== "function") return null;
+                      var hitNode = startRoot.elementFromPoint(x, y);
+                      var guard = 0;
+                      while (hitNode && hitNode.shadowRoot && typeof hitNode.shadowRoot.elementFromPoint === "function" && guard < 12) {
+                        var inner = hitNode.shadowRoot.elementFromPoint(x, y);
+                        if (!inner || inner === hitNode) break;
+                        hitNode = inner;
+                        guard++;
+                      }
+                      return hitNode;
+                    }
+                    var hitRoot = (doc && typeof doc.elementFromPoint === "function")
+                      ? doc
+                      : (el.getRootNode ? el.getRootNode() : null);
+                    if (hitRoot && typeof hitRoot.elementFromPoint === "function") {
+                      var hit = deepElementFromPoint(hitRoot, cx, cy);
+                      if (hit && !shadowContains(el, hit) && !shadowContains(hit, el)) {
                         var blocker = (hit.tagName || "el").toLowerCase() + (hit.id ? ("#" + hit.id) : "") + (hit.getAttribute && hit.getAttribute("role") ? ("[role=" + hit.getAttribute("role") + "]") : "");
                         return JSON.stringify({ ok: false, status: "occluded", error: "occluded", occluded_by: blocker, action_dispatched: false });
                       }

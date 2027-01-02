@@ -59,3 +59,6 @@ data class BrowserUiStrings(
     val viewportMobile: String = "Mobile",
     val viewportDesktop: String = "Desktop",
 )
+
+val DefaultBrowserUiColors: BrowserUiColors = BrowserUiColors()
+val DefaultBrowserUiStrings: BrowserUiStrings = BrowserUiStrings()

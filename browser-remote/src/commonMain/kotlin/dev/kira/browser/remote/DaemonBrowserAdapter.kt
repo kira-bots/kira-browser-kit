@@ -3,9 +3,12 @@ package dev.kira.browser.remote
 import dev.kira.browser.core.*
 
 import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.combine
+import kotlinx.coroutines.flow.flatMapLatest
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
 import kotlinx.serialization.Serializable
@@ -101,6 +104,7 @@ class DaemonBrowserAdapter(
         incognito: Boolean,
         target: BrowserTarget,
     ): BrowserResult<BrowserPageSnapshot> {
+        if (isHumanTakeoverActive()) return llmBlindFailure()
         val daemonId = resolveDaemonId(preferActiveSession = false) ?: return noDaemonFailure()
         val effectiveProfile = if (incognito) "incognito" else profileIdProvider()
         updateState(
@@ -738,11 +742,19 @@ class CompositeBrowserSessionPort(
     scope: CoroutineScope? = null,
 ) : BrowserSessionPort {
 
-    private var activePort: BrowserSessionPort = when {
-        daemonBrowser.supported -> daemonBrowser
-        phoneBrowser.supported -> phoneBrowser
-        else -> BrowserSessionPort.Unsupported
-    }
+    private val _activePort = MutableStateFlow<BrowserSessionPort>(
+        when {
+            daemonBrowser.supported -> daemonBrowser
+            phoneBrowser.supported -> phoneBrowser
+            else -> BrowserSessionPort.Unsupported
+        },
+    )
+
+    private var activePort: BrowserSessionPort
+        get() = _activePort.value
+        set(value) {
+            _activePort.value = value
+        }
 
     private val _session = MutableStateFlow<BrowserSessionState?>(null)
     override val session: StateFlow<BrowserSessionState?> = _session.asStateFlow()
@@ -753,16 +765,18 @@ class CompositeBrowserSessionPort(
 
     init {
         if (scope != null) {
-            scope.launch {
-                phoneBrowser.session.collect { state ->
-                    if (activePort === phoneBrowser) _session.value = state?.copy(ownerChatId = _ownerChatId.value ?: state.ownerChatId)
+            startSessionMirroring(scope)
+        }
+    }
+
+    @OptIn(ExperimentalCoroutinesApi::class)
+    private fun startSessionMirroring(scope: CoroutineScope) {
+        scope.launch {
+            _activePort.flatMapLatest { port -> port.session }
+                .combine(_ownerChatId) { state, ownerChatId ->
+                    state?.copy(ownerChatId = ownerChatId ?: state.ownerChatId)
                 }
-            }
-            scope.launch {
-                daemonBrowser.session.collect { state ->
-                    if (activePort === daemonBrowser) _session.value = state?.copy(ownerChatId = _ownerChatId.value ?: state.ownerChatId)
-                }
-            }
+                .collect { state -> _session.value = state }
         }
     }
 
@@ -785,13 +799,24 @@ class CompositeBrowserSessionPort(
         if (!chosen.supported) {
             return BrowserResult.Failure(BrowserError.Policy("Requested browser target ${target.wire} is not available"))
         }
+        // Preserve LLM blindness during active human takeover on the daemon browser: never hijack,
+        // reset user control, or silently fall back to the phone browser.
+        if (daemonBrowser.session.value?.userHasControl == true &&
+            (chosen === daemonBrowser || target == BrowserTarget.AUTO)
+        ) {
+            return BrowserResult.Failure(
+                BrowserError.Policy("Human takeover is active; Kira is paused and blind until you hand back control"),
+            )
+        }
         activePort = chosen
         val result = chosen.open(url = url, incognito = incognito, target = target)
 
         // Seamless AUTO fallback to Tier 1 phone browser if daemon is transiently unreachable or CDP closed.
+        // Never fall back or clear userHasControl/sheetOpen when human takeover is active or denied by blindness.
         if (target == BrowserTarget.AUTO &&
             chosen === daemonBrowser &&
             result is BrowserResult.Failure &&
+            daemonBrowser.session.value?.userHasControl != true &&
             shouldFallbackToPhone(result.error) &&
             phoneBrowser.supported
         ) {
@@ -834,8 +859,13 @@ class CompositeBrowserSessionPort(
             return BrowserResult.Failure(BrowserError.Policy("On-device Tier 1 browser is not available on this platform"))
         }
         if (activePort === daemonBrowser) {
-            daemonBrowser.dismissInteractive()
-            daemonBrowser.setUserControl(false)
+            val takeover = daemonBrowser as? RemoteBrowserTakeoverPort
+            if (takeover != null) {
+                takeover.stopTakeover()
+            } else {
+                daemonBrowser.dismissInteractive()
+                daemonBrowser.setUserControl(false)
+            }
         }
         activePort = phoneBrowser
         val result = phoneBrowser.open(url = url, incognito = false, target = BrowserTarget.PHONE)
@@ -912,6 +942,27 @@ class CompositeBrowserSessionPort(
     override suspend fun exportSessionForSync(domainOverride: String?): BrowserResult<ExportedBrowserSession> =
         phoneBrowser.exportSessionForSync(domainOverride)
 
+    override suspend fun waitFor(params: JsonObject): BrowserResult<JsonObject> {
+        val res = activePort.waitFor(params)
+        mirrorActiveSession()
+        return res
+    }
+
+    override suspend fun batch(params: JsonObject): BrowserResult<JsonObject> {
+        val res = activePort.batch(params)
+        mirrorActiveSession()
+        return res
+    }
+
+    override suspend fun domQuery(params: JsonObject): BrowserResult<JsonObject> =
+        activePort.domQuery(params)
+
+    override suspend fun networkLog(params: JsonObject): BrowserResult<JsonObject> =
+        activePort.networkLog(params)
+
+    override suspend fun cookieStatus(params: JsonObject): BrowserResult<JsonObject> =
+        activePort.cookieStatus(params)
+
     /**
      * Switches the active browser target to [BrowserTarget.DAEMON] when a daemon-offloaded turn
      * opened or interacted with a page directly inside `kira-daemon`.
@@ -973,14 +1024,31 @@ class CompositeBrowserSessionPort(
         }
     }
 
-    private fun shouldFallbackToPhone(error: BrowserError): Boolean = when (error) {
-        is BrowserError.Network,
-        is BrowserError.Unavailable,
-        is BrowserError.Policy,
-        is BrowserError.InvalidRequest,
-        is BrowserError.Unknown,
-        -> !isUrlSecurityDenial(error)
-        else -> false
+    private fun shouldFallbackToPhone(error: BrowserError): Boolean {
+        if (daemonBrowser.session.value?.userHasControl == true) return false
+        if (isHumanTakeoverError(error)) return false
+        return when (error) {
+            is BrowserError.Network,
+            is BrowserError.Unavailable,
+            is BrowserError.Policy,
+            is BrowserError.InvalidRequest,
+            is BrowserError.Unknown,
+            -> !isUrlSecurityDenial(error)
+            else -> false
+        }
+    }
+
+    private fun isHumanTakeoverError(error: BrowserError): Boolean {
+        if (error is BrowserError.Permission) return true
+        val d = error.message.lowercase()
+        return "takeover" in d ||
+            "llmblindduringtakeover" in d ||
+            "llm_blind" in d ||
+            "llm blind" in d ||
+            "human control" in d ||
+            "human_control" in d ||
+            "paused and blind" in d ||
+            "user_control" in d
     }
 
     private fun isUrlSecurityDenial(error: BrowserError): Boolean {

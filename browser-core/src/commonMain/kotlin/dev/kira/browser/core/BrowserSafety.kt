@@ -19,7 +19,14 @@ data class BrowserOrigin(
 
     companion object {
         fun canonicalHost(host: String): String =
-            host.trim().removePrefix("[").removeSuffix("]").trimEnd('.').lowercase()
+            host.trim()
+                .removePrefix("[")
+                .removeSuffix("]")
+                .replace('\u3002', '.') // UTS#46 ideographic full stop 。
+                .replace('\uFF0E', '.') // UTS#46 fullwidth full stop ．
+                .replace('\uFF61', '.') // UTS#46 halfwidth ideographic full stop ｡
+                .trimEnd('.')
+                .lowercase()
 
         fun parseHttps(rawUrl: String): BrowserOrigin? {
             if (!rawUrl.startsWith("https://", ignoreCase = true)) return null
@@ -168,18 +175,17 @@ internal object BrowserIpClassifier {
 
     private fun classifyV6(b: ByteArray): BrowserAddressClass {
         fun word(i: Int) = ((b[2 * i].toInt() and 0xFF) shl 8) or (b[2 * i + 1].toInt() and 0xFF)
-        fun embeddedV4(from: Int) = classifyV4(b.copyOfRange(from, from + 4))
         val firstFiveZero = (0 until 5).all { word(it) == 0 }
         return when {
             b.all { it == 0.toByte() } -> BrowserAddressClass.UNSPECIFIED
             (0 until 7).all { word(it) == 0 } && word(7) == 1 -> BrowserAddressClass.LOOPBACK
-            firstFiveZero && word(5) == 0xFFFF -> embeddedV4(12)
+            firstFiveZero && word(5) == 0xFFFF -> BrowserAddressClass.RESERVED
             firstFiveZero && word(5) == 0 -> BrowserAddressClass.RESERVED
-            word(0) == 0x64 && word(1) == 0xff9b && (2 until 6).all { word(it) == 0 } -> embeddedV4(12)
+            word(0) == 0x64 && word(1) == 0xff9b && (2 until 6).all { word(it) == 0 } -> BrowserAddressClass.RESERVED
             word(0) == 0x64 && word(1) == 0xff9b && word(2) == 1 -> BrowserAddressClass.PRIVATE
             word(0) == 0x2001 && word(1) == 0x0db8 -> BrowserAddressClass.DOCUMENTATION
             word(0) == 0x2001 && word(1) < 0x0200 -> BrowserAddressClass.RESERVED
-            word(0) == 0x2002 -> embeddedV4(2)
+            word(0) == 0x2002 -> BrowserAddressClass.RESERVED
             (word(0) and 0xFE00) == 0xFC00 -> BrowserAddressClass.UNIQUE_LOCAL
             (word(0) and 0xFFC0) == 0xFE80 -> BrowserAddressClass.LINK_LOCAL
             (word(0) and 0xFFC0) == 0xFEC0 -> BrowserAddressClass.PRIVATE
@@ -257,10 +263,12 @@ object BrowserUrlGuard {
 
     private fun blockedHostReason(host: String): String? = when {
         host.isEmpty() -> "empty host"
+        host.startsWith('.') || ".." in host -> "empty label in host"
         host == "localhost" || host.endsWith(".localhost") -> "localhost"
         host.endsWith(".local") -> "mDNS .local host"
         host.endsWith(".internal") -> "internal host"
         host.endsWith(".home.arpa") || host.endsWith(".lan") -> "local-network host"
+        host.any { it.code > 0x7F } -> "non-ASCII host"
         '.' !in host -> "single-label host"
         HEX_OR_DEC_LITERAL.matches(host) -> "non-canonical numeric host"
         host.split('.').all { label -> label.isNotEmpty() && HEX_OR_DEC_LITERAL.matches(label) } ->
@@ -425,29 +433,88 @@ object BrowserActionClassifier {
         )
     }
 
+    private val SAFE_NAV_KEYS = setOf(
+        "escape",
+        "tab",
+        "arrowdown",
+        "arrowup",
+        "arrowleft",
+        "arrowright",
+        "home",
+        "end",
+        "pageup",
+        "pagedown",
+    )
+
+    private fun isActivatingKeySpec(keySpec: String): Boolean {
+        if (keySpec == " " || keySpec.endsWith("+ ")) return true
+        val normalized = keySpec.trim().lowercase()
+        if (normalized.isEmpty()) return false
+        val mainKey = normalized.substringAfterLast('+').trim()
+        return mainKey == "enter" ||
+            mainKey == "return" ||
+            mainKey == "space" ||
+            mainKey == "spacebar"
+    }
+
     fun classify(
         action: BrowserAction,
         targetElement: BrowserRefElement?,
         snapshot: BrowserPageSnapshot?,
         privateDataAccessed: Boolean,
     ): BrowserActionClassification {
-        if (action is BrowserAction.Scroll || action is BrowserAction.Wait || action is BrowserAction.Focus) {
+        if (action is BrowserAction.Scroll || action is BrowserAction.Wait) {
+            return BrowserActionClassification(requiresCommitApproval = false, requiresUserTakeover = false)
+        }
+
+        if (action is BrowserAction.Focus) {
+            if (targetElement != null && isSensitiveElement(targetElement)) {
+                return BrowserActionClassification(
+                    requiresCommitApproval = true,
+                    requiresUserTakeover = true,
+                    reason = "Target element '${targetElement.label.ifBlank { targetElement.ref }}' is a sensitive credential or payment field",
+                )
+            }
+            if (targetElement != null && isIrreversibleElement(targetElement)) {
+                return BrowserActionClassification(
+                    requiresCommitApproval = true,
+                    requiresUserTakeover = false,
+                    reason = "Focusing irreversible element '${targetElement.label.ifBlank { targetElement.ref }}' requires approval",
+                )
+            }
             return BrowserActionClassification(requiresCommitApproval = false, requiresUserTakeover = false)
         }
 
         if (action is BrowserAction.PressKey) {
             val k = action.key.trim().lowercase()
-            if (k in setOf("escape", "tab", "arrowdown", "arrowup", "arrowleft", "arrowright", "home", "end", "pageup", "pagedown")) {
+            if (action.key != " " && k in SAFE_NAV_KEYS) {
                 return BrowserActionClassification(requiresCommitApproval = false, requiresUserTakeover = false)
             }
-            if (k == "enter" || k.endsWith("+enter")) {
+            if (targetElement != null && isSensitiveElement(targetElement)) {
+                return BrowserActionClassification(
+                    requiresCommitApproval = true,
+                    requiresUserTakeover = true,
+                    reason = "Target element '${targetElement.label.ifBlank { targetElement.ref }}' is a sensitive credential or payment field",
+                )
+            }
+            if (targetElement != null && isIrreversibleElement(targetElement)) {
+                return BrowserActionClassification(
+                    requiresCommitApproval = true,
+                    requiresUserTakeover = false,
+                    reason = "Target element '${targetElement.label.ifBlank { targetElement.ref }}' is an irreversible or form-submission action",
+                )
+            }
+            if (isActivatingKeySpec(action.key)) {
                 val isSearch = targetElement?.role.equals("searchbox", ignoreCase = true) ||
                     targetElement?.inputType.equals("search", ignoreCase = true)
                 if (!isSearch) {
+                    val sensitivePageTakeover = targetElement == null &&
+                        snapshot != null &&
+                        (snapshot.hasPasswordField || snapshot.hasPaymentField)
                     return BrowserActionClassification(
                         requiresCommitApproval = true,
-                        requiresUserTakeover = false,
-                        reason = "Pressing '${action.key}' may submit or publish a form",
+                        requiresUserTakeover = sensitivePageTakeover,
+                        reason = "Pressing '${action.key}' may submit or activate a form control",
                     )
                 }
             }

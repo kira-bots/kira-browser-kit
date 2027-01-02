@@ -2,7 +2,7 @@
 
 package dev.kira.browser.ui
 
-import androidx.compose.foundation.Image
+import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
@@ -44,7 +44,10 @@ import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.Immutable
 import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.SideEffect
 import androidx.compose.runtime.Stable
+import androidx.compose.runtime.State
+import androidx.compose.runtime.derivedStateOf
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -55,9 +58,9 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.FilterQuality
 import androidx.compose.ui.graphics.ImageBitmap
 import androidx.compose.ui.input.pointer.pointerInput
-import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.layout.onSizeChanged
 import androidx.compose.ui.platform.LocalFocusManager
 import androidx.compose.ui.platform.LocalLayoutDirection
@@ -74,13 +77,16 @@ import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.text.input.PasswordVisualTransformation
 import androidx.compose.ui.text.input.VisualTransformation
 import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.IntOffset
 import androidx.compose.ui.unit.IntSize
 import androidx.compose.ui.unit.LayoutDirection
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.withContext
 import kotlin.math.min
+import kotlin.math.roundToInt
 import kotlin.time.TimeSource
 
 private val CanvasFrameShape = RoundedCornerShape(16.dp)
@@ -88,6 +94,21 @@ private val BannerCardShape = RoundedCornerShape(14.dp)
 private val CanvasPillShape = RoundedCornerShape(999.dp)
 
 private class CanvasSizeHolder(var value: IntSize = IntSize.Zero)
+
+private class FrameDispatchTracker(
+    var lastSeq: Long = -1L,
+    var lastBytes: ByteArray? = null,
+)
+
+/**
+ * Computes the safe next `draftText` when input masking transitions.
+ * Never unmasks a typed password: transitioning `maskInput` from `true` to `false` always clears `draftText`.
+ */
+internal fun resolveDraftTextOnMaskTransition(
+    currentDraftText: String,
+    wasMasked: Boolean,
+    nextMasked: Boolean,
+): String = if (wasMasked && !nextMasked) "" else currentDraftText
 
 enum class RemoteViewportMode(val cssWidth: Int, val cssHeight: Int) {
     MOBILE(cssWidth = 390, cssHeight = 844),
@@ -136,11 +157,27 @@ data class RemoteBrowserCanvasUiState(
             (
                 jpegBytes === other.jpegBytes ||
                     (frameSeq > 0L && frameSeq == other.frameSeq && jpegBytes?.size == other.jpegBytes?.size) ||
-                    (jpegBytes != null && other.jpegBytes != null && jpegBytes.contentEquals(other.jpegBytes))
+                    (
+                        jpegBytes != null &&
+                            other.jpegBytes != null &&
+                            jpegBytes.size == other.jpegBytes.size &&
+                            jpegBytes.contentEquals(other.jpegBytes)
+                        )
                 )
 
-    override fun hashCode(): Int =
-        listOf(url, title, daemonLabel, frameSeq, viewportWidthCss, viewportHeightCss, viewportMode, passwordFieldFocused, passkeyDetected, takeoverReason).hashCode()
+    override fun hashCode(): Int {
+        var result = url.hashCode()
+        result = 31 * result + title.hashCode()
+        result = 31 * result + (daemonLabel?.hashCode() ?: 0)
+        result = 31 * result + frameSeq.hashCode()
+        result = 31 * result + viewportWidthCss
+        result = 31 * result + viewportHeightCss
+        result = 31 * result + viewportMode.hashCode()
+        result = 31 * result + passwordFieldFocused.hashCode()
+        result = 31 * result + passkeyDetected.hashCode()
+        result = 31 * result + (takeoverReason?.hashCode() ?: 0)
+        return result
+    }
 }
 
 @Stable
@@ -155,7 +192,7 @@ interface RemoteBrowserCallbacks {
 }
 
 /**
- * Maps a canvas pointer tap into CSS viewport coordinates accounting for [ContentScale.Fit]
+ * Maps a canvas pointer tap into CSS viewport coordinates accounting for `ContentScale.Fit`
  * letterboxing/pillarboxing. Returns `null` if the canvas or viewport is empty or tap is outside the frame.
  */
 fun mapCanvasPointToCssViewport(
@@ -214,28 +251,81 @@ fun RemoteBrowserCanvas(
     state: RemoteBrowserCanvasUiState,
     callbacks: RemoteBrowserCallbacks,
     modifier: Modifier = Modifier,
-    colors: BrowserUiColors = BrowserUiColors(),
-    strings: BrowserUiStrings = BrowserUiStrings(),
+    colors: BrowserUiColors = DefaultBrowserUiColors,
+    strings: BrowserUiStrings = DefaultBrowserUiStrings,
 ) {
-    var activeBitmap by remember { mutableStateOf<ImageBitmap?>(null) }
-    LaunchedEffect(state.frameSeq, state.jpegBytes) {
-        val bytes = state.jpegBytes
-        activeBitmap = if (bytes != null && bytes.isNotEmpty()) {
-            withContext(Dispatchers.Default) { decodeJpegToImageBitmap(bytes) }
-        } else {
-            null
-        }
-    }
-    DisposableEffect(Unit) {
-        onDispose { activeBitmap = null }
-    }
-
     val canvasSizeHolder = remember { CanvasSizeHolder() }
     var draftText by remember { mutableStateOf("") }
-    var maskInput by remember(state.passwordFieldFocused) { mutableStateOf(state.passwordFieldFocused) }
-    val latestCallbacks by rememberUpdatedState(callbacks)
+    var maskInput by remember { mutableStateOf(state.passwordFieldFocused) }
+    LaunchedEffect(state.passwordFieldFocused) {
+        draftText = resolveDraftTextOnMaskTransition(
+            currentDraftText = draftText,
+            wasMasked = maskInput,
+            nextMasked = state.passwordFieldFocused,
+        )
+        maskInput = state.passwordFieldFocused
+    }
+    DisposableEffect(Unit) {
+        onDispose { draftText = "" }
+    }
+
+    val latestCallbacksState = rememberUpdatedState(callbacks)
+    val latestUrlState = rememberUpdatedState(state.url)
     val focusManager = LocalFocusManager.current
     val keyboardController = LocalSoftwareKeyboardController.current
+
+    val onToggleViewport = remember {
+        { mode: RemoteViewportMode -> latestCallbacksState.value.onToggleViewport(mode) }
+    }
+    val onContinueOnPhone = remember {
+        { latestCallbacksState.value.onContinueOnPhone(latestUrlState.value) }
+    }
+    val onTapViewport = remember(focusManager, keyboardController) {
+        { x: Double, y: Double ->
+            focusManager.clearFocus(force = true)
+            keyboardController?.hide()
+            latestCallbacksState.value.onTap(x, y)
+        }
+    }
+    val onScrollViewport = remember {
+        { x: Double, y: Double, dx: Double, dy: Double ->
+            latestCallbacksState.value.onScroll(x, y, dx, dy)
+        }
+    }
+    val onDraftTextChange = remember {
+        { next: String -> draftText = next }
+    }
+    val onToggleMask = remember {
+        {
+            val next = !maskInput
+            draftText = resolveDraftTextOnMaskTransition(
+                currentDraftText = draftText,
+                wasMasked = maskInput,
+                nextMasked = next,
+            )
+            maskInput = next
+        }
+    }
+    val onSubmitDraft = remember {
+        {
+            val payload = draftText
+            if (payload.isNotEmpty()) {
+                draftText = ""
+                latestCallbacksState.value.onInsertText(payload)
+            }
+        }
+    }
+    val onKeyPress = remember {
+        { key: String -> latestCallbacksState.value.onKey(key) }
+    }
+    val onDoneClick = remember(focusManager, keyboardController) {
+        {
+            draftText = ""
+            focusManager.clearFocus(force = true)
+            keyboardController?.hide()
+            latestCallbacksState.value.onDoneHandBack()
+        }
+    }
 
     Column(
         modifier = modifier
@@ -255,7 +345,7 @@ fun RemoteBrowserCanvas(
             viewportMode = state.viewportMode,
             colors = colors,
             strings = strings,
-            onToggleViewport = { mode -> latestCallbacks.onToggleViewport(mode) },
+            onToggleViewport = onToggleViewport,
         )
 
         CompositionLocalProvider(LocalLayoutDirection provides LayoutDirection.Ltr) {
@@ -273,7 +363,7 @@ fun RemoteBrowserCanvas(
             RemoteBrowserPasskeyBanner(
                 colors = colors,
                 strings = strings,
-                onContinueOnPhone = { latestCallbacks.onContinueOnPhone(state.url) },
+                onContinueOnPhone = onContinueOnPhone,
             )
         }
 
@@ -293,18 +383,15 @@ fun RemoteBrowserCanvas(
         }
 
         RemoteBrowserViewportSurface(
-            activeBitmap = activeBitmap,
+            frameSeq = state.frameSeq,
+            jpegBytes = state.jpegBytes,
             viewportWidthCss = state.viewportWidthCss,
             viewportHeightCss = state.viewportHeightCss,
             canvasSizeHolder = canvasSizeHolder,
             colors = colors,
             strings = strings,
-            onTap = { x, y ->
-                focusManager.clearFocus(force = true)
-                keyboardController?.hide()
-                latestCallbacks.onTap(x, y)
-            },
-            onScroll = { x, y, dx, dy -> latestCallbacks.onScroll(x, y, dx, dy) },
+            onTap = onTapViewport,
+            onScroll = onScrollViewport,
             modifier = Modifier
                 .weight(1f)
                 .fillMaxWidth(),
@@ -312,16 +399,10 @@ fun RemoteBrowserCanvas(
 
         RemoteBrowserInputBar(
             draftText = draftText,
-            onDraftTextChange = { draftText = it },
+            onDraftTextChange = onDraftTextChange,
             maskInput = maskInput,
-            onToggleMask = { maskInput = !maskInput },
-            onSubmit = {
-                if (draftText.isNotEmpty()) {
-                    val payload = draftText
-                    draftText = ""
-                    latestCallbacks.onInsertText(payload)
-                }
-            },
+            onToggleMask = onToggleMask,
+            onSubmit = onSubmitDraft,
             colors = colors,
             strings = strings,
         )
@@ -329,16 +410,11 @@ fun RemoteBrowserCanvas(
         RemoteBrowserKeyStrip(
             colors = colors,
             strings = strings,
-            onKey = { key -> latestCallbacks.onKey(key) },
+            onKey = onKeyPress,
         )
 
         Button(
-            onClick = {
-                draftText = ""
-                focusManager.clearFocus(force = true)
-                keyboardController?.hide()
-                latestCallbacks.onDoneHandBack()
-            },
+            onClick = onDoneClick,
             shape = CanvasPillShape,
             colors = ButtonDefaults.buttonColors(containerColor = colors.primary, contentColor = colors.onPrimary),
             modifier = Modifier
@@ -432,7 +508,8 @@ private fun RemoteBrowserPasskeyBanner(
 
 @Composable
 private fun RemoteBrowserViewportSurface(
-    activeBitmap: ImageBitmap?,
+    frameSeq: Long,
+    jpegBytes: ByteArray?,
     viewportWidthCss: Int,
     viewportHeightCss: Int,
     canvasSizeHolder: CanvasSizeHolder,
@@ -442,6 +519,38 @@ private fun RemoteBrowserViewportSurface(
     onScroll: (Double, Double, Double, Double) -> Unit,
     modifier: Modifier = Modifier,
 ) {
+    val frameChannel = remember { Channel<ByteArray>(Channel.CONFLATED) }
+    val dispatchTracker = remember { FrameDispatchTracker() }
+    val activeBitmapState = remember { mutableStateOf<ImageBitmap?>(null) }
+
+    SideEffect {
+        val bytes = jpegBytes
+        if (frameSeq != dispatchTracker.lastSeq || bytes !== dispatchTracker.lastBytes) {
+            dispatchTracker.lastSeq = frameSeq
+            dispatchTracker.lastBytes = bytes
+            if (bytes != null && bytes.isNotEmpty()) {
+                frameChannel.trySend(bytes)
+            } else if (frameSeq == 0L && bytes == null) {
+                activeBitmapState.value = null
+            }
+        }
+    }
+    LaunchedEffect(frameChannel) {
+        for (bytes in frameChannel) {
+            val decoded = withContext(Dispatchers.Default) { decodeJpegToImageBitmap(bytes) }
+            // Retain the last valid frame on malformed/empty payloads to prevent loading spinner flicker.
+            if (decoded != null) {
+                activeBitmapState.value = decoded
+            }
+        }
+    }
+    DisposableEffect(frameChannel) {
+        onDispose {
+            frameChannel.close()
+            activeBitmapState.value = null
+        }
+    }
+
     val latestOnTap by rememberUpdatedState(onTap)
     val latestOnScroll by rememberUpdatedState(onScroll)
     Box(
@@ -476,6 +585,11 @@ private fun RemoteBrowserViewportSurface(
                     }
                 }
                 detectDragGestures(
+                    onDragStart = {
+                        accDx = 0.0
+                        accDy = 0.0
+                        lastFlushMark = TimeSource.Monotonic.markNow()
+                    },
                     onDragEnd = { flushAccumulatedScroll() },
                     onDragCancel = {
                         accDx = 0.0
@@ -504,11 +618,10 @@ private fun RemoteBrowserViewportSurface(
             },
         contentAlignment = Alignment.Center,
     ) {
-        if (activeBitmap != null) {
-            Image(
-                bitmap = activeBitmap,
-                contentDescription = strings.canvasContentDescription,
-                contentScale = ContentScale.Fit,
+        val hasFrame by remember { derivedStateOf { activeBitmapState.value != null } }
+        if (hasFrame) {
+            RemoteBrowserFrameCanvas(
+                bitmapState = activeBitmapState,
                 modifier = Modifier.fillMaxSize(),
             )
         } else {
@@ -528,6 +641,28 @@ private fun RemoteBrowserViewportSurface(
                 )
             }
         }
+    }
+}
+
+@Composable
+private fun RemoteBrowserFrameCanvas(
+    bitmapState: State<ImageBitmap?>,
+    modifier: Modifier = Modifier,
+) {
+    Canvas(modifier = modifier) {
+        val bmp = bitmapState.value ?: return@Canvas
+        if (bmp.width <= 0 || bmp.height <= 0 || size.width <= 0f || size.height <= 0f) return@Canvas
+        val scale = min(size.width / bmp.width.toFloat(), size.height / bmp.height.toFloat())
+        val dstW = (bmp.width * scale).roundToInt().coerceAtLeast(1)
+        val dstH = (bmp.height * scale).roundToInt().coerceAtLeast(1)
+        val dstX = ((size.width - dstW) / 2f).roundToInt()
+        val dstY = ((size.height - dstH) / 2f).roundToInt()
+        drawImage(
+            image = bmp,
+            dstOffset = IntOffset(dstX, dstY),
+            dstSize = IntSize(dstW, dstH),
+            filterQuality = FilterQuality.Medium,
+        )
     }
 }
 

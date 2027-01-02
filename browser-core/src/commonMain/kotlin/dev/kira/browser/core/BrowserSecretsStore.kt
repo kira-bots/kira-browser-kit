@@ -1,9 +1,11 @@
 package dev.kira.browser.core
 
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.withContext
 import kotlinx.serialization.Serializable
 import kotlinx.serialization.builtins.ListSerializer
 import kotlinx.serialization.json.Json
@@ -82,17 +84,28 @@ class BrowserSecretsStore(
             label = label.trim().ifBlank { key },
             createdAt = nowMillis(),
         )
+        val secretBytes = secretValue.encodeToByteArray()
+        var vaultWritten = false
         return try {
-            vault.put(vaultKey(key), secretValue.encodeToByteArray())
+            vault.put(vaultKey(key), secretBytes)
+            vaultWritten = true
             lock.withLock {
                 val updated = readIndex().filterNot { it.key.equals(key, ignoreCase = true) } + entry
                 metadataStore.put(INDEX_SETTING_KEY, json.encodeToString(listSerializer, updated))
             }
             BrowserResult.Success(entry)
         } catch (e: CancellationException) {
+            if (vaultWritten) {
+                withContext(NonCancellable) { runCatching { vault.delete(vaultKey(key)) } }
+            }
             throw e
         } catch (err: Throwable) {
+            if (vaultWritten) {
+                withContext(NonCancellable) { runCatching { vault.delete(vaultKey(key)) } }
+            }
             BrowserResult.Failure(BrowserError.Storage(err.message ?: "Failed to store browser secret"))
+        } finally {
+            secretBytes.fill(0)
         }
     }
 
@@ -173,6 +186,9 @@ class BrowserSecretsStore(
         fun normalizeDomain(raw: String): String =
             raw.trim()
                 .lowercase()
+                .replace('\u3002', '.')
+                .replace('\uFF0E', '.')
+                .replace('\uFF61', '.')
                 .removePrefix("https://")
                 .removePrefix("http://")
                 .substringBefore('/')

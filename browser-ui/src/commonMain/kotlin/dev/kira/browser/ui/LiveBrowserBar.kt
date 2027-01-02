@@ -73,8 +73,8 @@ fun LiveBrowserBar(
     onClose: () -> Unit,
     onSyncToWorkspace: (() -> Unit)? = null,
     modifier: Modifier = Modifier,
-    colors: BrowserUiColors = BrowserUiColors(),
-    strings: BrowserUiStrings = BrowserUiStrings(),
+    colors: BrowserUiColors = DefaultBrowserUiColors,
+    strings: BrowserUiStrings = DefaultBrowserUiStrings,
 ) {
     val (statusText, dotColor) = when {
         session.userHasControl || session.status == LiveBrowserStatusUi.USER_CONTROL ->

@@ -75,21 +75,32 @@ class IosLiveBrowser : BrowserSessionPort {
     private val _session = MutableStateFlow<BrowserSessionState?>(null)
     override val session: StateFlow<BrowserSessionState?> = _session.asStateFlow()
     private val eventListener: (String) -> Unit = ::handleNativeEvent
+    private var listenerRegistered: Boolean = false
 
     override val supported: Boolean
         get() = bridgeLock.withLock { registeredBridge != null }
 
-    init {
+    private fun ensureEventListenerRegistered() {
         bridgeLock.withLock {
-            eventListeners += eventListener
+            if (!listenerRegistered) {
+                eventListeners += eventListener
+                listenerRegistered = true
+            }
             attachSinkLocked()
         }
     }
 
-    fun dispose() {
+    private fun unregisterEventListener() {
         bridgeLock.withLock {
-            eventListeners.remove(eventListener)
+            if (listenerRegistered) {
+                eventListeners.remove(eventListener)
+                listenerRegistered = false
+            }
         }
+    }
+
+    fun dispose() {
+        unregisterEventListener()
     }
 
     override suspend fun open(
@@ -101,6 +112,7 @@ class IosLiveBrowser : BrowserSessionPort {
             is BrowserUrlCheck.Blocked -> return BrowserResult.Failure(BrowserError.Policy(c.reason))
             is BrowserUrlCheck.Allowed -> c
         }
+        ensureEventListenerRegistered()
         val prev = _session.value
         _session.value = BrowserSessionState(
             url = checked.normalizedUrl,
@@ -226,12 +238,14 @@ class IosLiveBrowser : BrowserSessionPort {
 
     override suspend fun close() {
         _session.value = null
+        unregisterEventListener()
         val cmd = buildJsonObject { put("op", "close") }.toString()
         callBridge(cmd, timeoutMillis = 5_000L)
     }
 
     override fun presentInteractive(userTakeControl: Boolean) {
         val current = _session.value ?: return
+        ensureEventListenerRegistered()
         fireAndForget(
             buildJsonObject {
                 put("op", "present")
@@ -393,7 +407,10 @@ class IosLiveBrowser : BrowserSessionPort {
                     },
                 )
             }
-            "closed" -> _session.value = null
+            "closed" -> {
+                _session.value = null
+                unregisterEventListener()
+            }
         }
     }
 
@@ -411,6 +428,9 @@ class IosLiveBrowser : BrowserSessionPort {
             suspendCancellableCoroutine<BrowserResult<String>> { cont ->
                 val doneLock = BrowserLock()
                 var settled = false
+                cont.invokeOnCancellation {
+                    doneLock.withLock { settled = true }
+                }
                 bridge.execute(id, commandJson) { resultJson, err ->
                     val shouldResume = doneLock.withLock {
                         if (settled) false else {

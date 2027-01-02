@@ -41,4 +41,43 @@ class RemoteBrowserCoordinateMappingTest {
         assertEquals(0.0, scroll.deltaX, 0.01)
         assertEquals(100.0, scroll.deltaY, 0.01)
     }
+
+    @Test fun clearsDraftTextWheneverMaskInputTransitionsFromTrueToFalse() {
+        // Transitioning masked -> unmasked MUST clear draftText so a typed password is never revealed.
+        assertEquals(
+            "",
+            resolveDraftTextOnMaskTransition(
+                currentDraftText = "demo-masked-input",
+                wasMasked = true,
+                nextMasked = false,
+            ),
+        )
+        // Staying masked preserves draftText.
+        assertEquals(
+            "demo-masked-input",
+            resolveDraftTextOnMaskTransition(
+                currentDraftText = "demo-masked-input",
+                wasMasked = true,
+                nextMasked = true,
+            ),
+        )
+        // Transitioning unmasked -> masked preserves draftText (masks it).
+        assertEquals(
+            "hello",
+            resolveDraftTextOnMaskTransition(
+                currentDraftText = "hello",
+                wasMasked = false,
+                nextMasked = true,
+            ),
+        )
+        // Staying unmasked preserves draftText.
+        assertEquals(
+            "hello",
+            resolveDraftTextOnMaskTransition(
+                currentDraftText = "hello",
+                wasMasked = false,
+                nextMasked = false,
+            ),
+        )
+    }
 }

@@ -183,5 +183,119 @@ class BrowserGuardAndScriptsTest {
 
         val focusJs = BrowserJsScripts.actionScript(BrowserAction.Focus("snap-9", "@e2"))
         assertTrue(focusJs.contains("el.focus"))
+
+        val clickJs = BrowserJsScripts.actionScript(BrowserAction.Click("snap-9", "@e3"))
+        assertTrue(clickJs.contains("shadowContains"))
+        assertTrue(clickJs.contains("deepElementFromPoint"))
+        assertTrue(clickJs.contains("shadowRoot.elementFromPoint"))
+        assertTrue(clickJs.contains("cur.host"))
+    }
+
+    @Test
+    fun urlGuardBlocksUts46FullwidthAndIdeographicDotSsrfBypasses() {
+        val bypassUrls = listOf(
+            "https://sub.localhost\u3002/",
+            "https://localhost\u3002/admin",
+            "https://metadata.google.internal\u3002/",
+            "https://metadata.google.internal\uFF0E/computeMetadata/v1/",
+            "https://printer.local\uFF0E/status",
+            "https://printer.local\uFF61/status",
+            "https://127\u30020\u30020\u30021/admin",
+            "https://169\uFF0E254\uFF0E169\uFF0E254/latest/meta-data/",
+            "https://example..com/",
+            "https://\uFF4C\uFF4F\uFF43\uFF41\uFF4C\uFF48\uFF4F\uFF53\uFF54/admin",
+            "https://[::ffff:127.0.0.1]/admin",
+            "https://[::ffff:1.1.1.1]/",
+        )
+        for (url in bypassUrls) {
+            assertIs<BrowserUrlCheck.Blocked>(
+                BrowserUrlGuard.validate(url),
+                "Expected UTS#46 / SSRF URL to be blocked: $url",
+            )
+        }
+    }
+
+    @Test
+    fun actionClassifierRequiresHitlForFocusAndActivatingPressKeySpaceReturnEnter() {
+        val deleteButton = BrowserRefElement(
+            ref = "e1",
+            role = "button",
+            tag = "button",
+            label = "Delete Account",
+        )
+        val submitInput = BrowserRefElement(
+            ref = "e2",
+            role = "button",
+            tag = "input",
+            label = "Go",
+            inputType = "submit",
+        )
+        val passwordInput = BrowserRefElement(
+            ref = "e3",
+            role = "textbox",
+            tag = "input",
+            label = "Password",
+            inputType = "password",
+        )
+        val searchBox = BrowserRefElement(
+            ref = "e4",
+            role = "searchbox",
+            tag = "input",
+            label = "Search",
+            inputType = "search",
+        )
+        val benignTextBox = BrowserRefElement(
+            ref = "e5",
+            role = "textbox",
+            tag = "input",
+            label = "Notes",
+            inputType = "text",
+        )
+        val normalSnapshot = BrowserPageSnapshot(
+            snapshotId = "s1",
+            url = "https://example.com/settings",
+            title = "Settings",
+            domain = "example.com",
+            elements = listOf(deleteButton, submitInput, searchBox, benignTextBox),
+            visibleTextExcerpt = "Settings",
+        )
+        val passwordSnapshot = normalSnapshot.copy(hasPasswordField = true)
+
+        // Focusing irreversible or sensitive elements must trigger HITL / takeover.
+        val focusDelete = BrowserActionClassifier.classify(BrowserAction.Focus("s1", "e1"), deleteButton, normalSnapshot, false)
+        assertTrue(focusDelete.requiresCommitApproval)
+        assertFalse(focusDelete.requiresUserTakeover)
+
+        val focusSubmit = BrowserActionClassifier.classify(BrowserAction.Focus("s1", "e2"), submitInput, normalSnapshot, false)
+        assertTrue(focusSubmit.requiresCommitApproval)
+
+        val focusPassword = BrowserActionClassifier.classify(BrowserAction.Focus("s1", "e3"), passwordInput, passwordSnapshot, false)
+        assertTrue(focusPassword.requiresCommitApproval)
+        assertTrue(focusPassword.requiresUserTakeover)
+
+        val focusBenign = BrowserActionClassifier.classify(BrowserAction.Focus("s1", "e5"), benignTextBox, normalSnapshot, false)
+        assertFalse(focusBenign.requiresCommitApproval)
+        assertFalse(focusBenign.requiresUserTakeover)
+
+        // Activating keys (Space, " ", Return, Enter, modifier combos) with null ref or on commit controls require HITL.
+        for (key in listOf("Space", " ", "Return", "Control+Return", "Enter", "Control+Enter", "Shift+Space")) {
+            val noRef = BrowserActionClassifier.classify(BrowserAction.PressKey("s1", key, ref = null), null, normalSnapshot, false)
+            assertTrue(noRef.requiresCommitApproval, "Expected HITL commit approval for PressKey('$key', ref=null)")
+
+            val onSubmit = BrowserActionClassifier.classify(BrowserAction.PressKey("s1", key, ref = "e2"), submitInput, normalSnapshot, false)
+            assertTrue(onSubmit.requiresCommitApproval, "Expected HITL commit approval for PressKey('$key', ref=submit)")
+
+            val onPasswordPage = BrowserActionClassifier.classify(BrowserAction.PressKey("s1", key, ref = null), null, passwordSnapshot, false)
+            assertTrue(onPasswordPage.requiresCommitApproval, "Expected HITL commit approval for PressKey('$key') on password page")
+            assertTrue(onPasswordPage.requiresUserTakeover, "Expected takeover for PressKey('$key', ref=null) on password page")
+        }
+
+        // Benign navigation keys and Enter on a searchbox remain allowed without HITL.
+        for (navKey in listOf("Escape", "Tab", "ArrowDown")) {
+            val nav = BrowserActionClassifier.classify(BrowserAction.PressKey("s1", navKey, ref = null), null, normalSnapshot, false)
+            assertFalse(nav.requiresCommitApproval, "Expected no HITL for nav key $navKey")
+        }
+        val enterSearch = BrowserActionClassifier.classify(BrowserAction.PressKey("s1", "Enter", ref = "e4"), searchBox, normalSnapshot, false)
+        assertFalse(enterSearch.requiresCommitApproval)
     }
 }

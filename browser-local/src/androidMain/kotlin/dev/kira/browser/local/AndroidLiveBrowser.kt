@@ -34,11 +34,13 @@ import java.util.Locale
 import kotlin.coroutines.resume
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.suspendCancellableCoroutine
+import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeoutOrNull
 import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.JsonObject
@@ -100,7 +102,6 @@ class AndroidLiveBrowser(
         runCatching {
             wv.evaluateJavascript("try{document.querySelectorAll('video,audio').forEach(function(m){m.pause();});}catch(_e){}", null)
             wv.onPause()
-            wv.pauseTimers()
         }
         destroyWebViewOnMain()
     }
@@ -138,7 +139,6 @@ class AndroidLiveBrowser(
             touchActivityOnMain()
             val wv = ensureWebViewOnMain(incognito)
             wv.onResume()
-            wv.resumeTimers()
             pendingNav?.complete(BrowserResult.Failure(BrowserError.Cancelled))
             pendingNav = navDeferred
             wv.loadUrl(checked.normalizedUrl)
@@ -227,20 +227,30 @@ class AndroidLiveBrowser(
     }
 
     override suspend fun screenshot(highlightRef: String?): BrowserResult<BrowserScreenshot> {
-        val capture = runOnMain {
+        val bmp = runOnMain {
             val wv = webView ?: return@runOnMain null
             val w = wv.width.coerceIn(1, 1080)
             val h = wv.height.coerceIn(1, 1920)
-            val bmp = Bitmap.createBitmap(w, h, Bitmap.Config.ARGB_8888)
-            val canvas = Canvas(bmp)
-            wv.draw(canvas)
-            val out = ByteArrayOutputStream()
-            bmp.compress(Bitmap.CompressFormat.PNG, 90, out)
-            bmp.recycle()
-            BrowserScreenshot("image/png", out.toByteArray(), w, h)
+            val bitmap = Bitmap.createBitmap(w, h, Bitmap.Config.ARGB_8888)
+            try {
+                val canvas = Canvas(bitmap)
+                wv.draw(canvas)
+                bitmap
+            } catch (t: Throwable) {
+                bitmap.recycle()
+                throw t
+            }
+        } ?: return BrowserResult.Failure(BrowserError.InvalidRequest("No live browser WebView active"))
+        val shot = withContext(Dispatchers.Default) {
+            try {
+                val out = ByteArrayOutputStream()
+                bmp.compress(Bitmap.CompressFormat.PNG, 90, out)
+                BrowserScreenshot("image/png", out.toByteArray(), bmp.width, bmp.height)
+            } finally {
+                bmp.recycle()
+            }
         }
-        return capture?.let { BrowserResult.Success(it) }
-            ?: BrowserResult.Failure(BrowserError.InvalidRequest("No live browser WebView active"))
+        return BrowserResult.Success(shot)
     }
 
     override suspend fun navigateBack(): BrowserResult<BrowserPageSnapshot> {
@@ -383,7 +393,14 @@ class AndroidLiveBrowser(
                 override fun shouldOverrideUrlLoading(view: WebView?, request: WebResourceRequest?): Boolean {
                     val targetUrl = request?.url?.toString().orEmpty()
                     return when (val check = BrowserUrlGuard.validate(targetUrl)) {
-                        is BrowserUrlCheck.Allowed -> false
+                        is BrowserUrlCheck.Allowed -> {
+                            if (check.normalizedUrl != targetUrl) {
+                                view?.loadUrl(check.normalizedUrl)
+                                true
+                            } else {
+                                false
+                            }
+                        }
                         is BrowserUrlCheck.Blocked -> {
                             pendingNav?.complete(BrowserResult.Failure(BrowserError.Policy(check.reason)))
                             pendingNav = null
@@ -394,25 +411,26 @@ class AndroidLiveBrowser(
 
                 override fun onPageFinished(view: WebView?, url: String?) {
                     val loaded = url.orEmpty()
-                    if (loaded.isNotEmpty() && loaded != "about:blank") {
-                        when (val check = BrowserUrlGuard.validate(loaded)) {
-                            is BrowserUrlCheck.Blocked -> {
-                                view?.stopLoading()
-                                view?.loadUrl("about:blank")
-                                pendingNav?.complete(BrowserResult.Failure(BrowserError.Policy(check.reason)))
-                                pendingNav = null
-                                return
-                            }
-                            is BrowserUrlCheck.Allowed -> {
-                                val title = view?.title?.takeIf { it.isNotBlank() } ?: check.origin.host
-                                sheetTitleView?.text = check.origin.host
-                                _session.value = _session.value?.copy(
-                                    url = loaded,
-                                    domain = check.origin.host,
-                                    title = title,
-                                    loading = false,
-                                )
-                            }
+                    if (loaded.isEmpty() || loaded == "about:blank") {
+                        return
+                    }
+                    when (val check = BrowserUrlGuard.validate(loaded)) {
+                        is BrowserUrlCheck.Blocked -> {
+                            view?.stopLoading()
+                            view?.loadUrl("about:blank")
+                            pendingNav?.complete(BrowserResult.Failure(BrowserError.Policy(check.reason)))
+                            pendingNav = null
+                            return
+                        }
+                        is BrowserUrlCheck.Allowed -> {
+                            val title = view?.title?.takeIf { it.isNotBlank() } ?: check.origin.host
+                            sheetTitleView?.text = check.origin.host
+                            _session.value = _session.value?.copy(
+                                url = loaded,
+                                domain = check.origin.host,
+                                title = title,
+                                loading = false,
+                            )
                         }
                     }
                     pendingNav?.complete(BrowserResult.Success(Unit))
@@ -737,17 +755,24 @@ class AndroidLiveBrowser(
 
     private suspend fun evaluateJs(script: String): String? = withTimeoutOrNull(EVAL_TIMEOUT_MILLIS) {
         suspendCancellableCoroutine { cont ->
-            mainHandler.post {
+            val runnable = Runnable {
+                if (!cont.isActive) return@Runnable
                 val wv = webView
                 if (wv == null) {
                     if (cont.isActive) cont.resume(null)
-                    return@post
+                    return@Runnable
                 }
-                wv.evaluateJavascript(script) { raw ->
-                    val decoded = decodeAndroidJsResult(raw)
-                    if (cont.isActive) cont.resume(decoded)
+                runCatching {
+                    wv.evaluateJavascript(script) { raw ->
+                        val decoded = decodeAndroidJsResult(raw)
+                        if (cont.isActive) cont.resume(decoded)
+                    }
+                }.onFailure {
+                    if (cont.isActive) cont.resume(null)
                 }
             }
+            cont.invokeOnCancellation { mainHandler.removeCallbacks(runnable) }
+            mainHandler.post(runnable)
         }
     }
 
@@ -762,11 +787,13 @@ class AndroidLiveBrowser(
 
     private suspend fun <T> runOnMain(block: () -> T): T = suspendCancellableCoroutine { cont ->
         if (Looper.myLooper() == Looper.getMainLooper()) {
-            cont.resume(block())
+            cont.resumeWith(runCatching(block))
         } else {
-            mainHandler.post {
-                if (cont.isActive) cont.resume(block())
+            val runnable = Runnable {
+                if (cont.isActive) cont.resumeWith(runCatching(block))
             }
+            cont.invokeOnCancellation { mainHandler.removeCallbacks(runnable) }
+            mainHandler.post(runnable)
         }
     }
 

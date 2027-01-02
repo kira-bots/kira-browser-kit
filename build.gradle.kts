@@ -10,7 +10,7 @@ plugins {
 
 val kitVersion = providers.gradleProperty("version")
     .orElse(providers.environmentVariable("KIT_VERSION"))
-    .orElse("0.2.0-rc.2")
+    .orElse("0.2.0-rc.3")
     .get()
     .removePrefix("v")
 
